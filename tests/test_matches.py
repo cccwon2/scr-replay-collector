@@ -330,6 +330,160 @@ class SummarizeReplayTests(unittest.TestCase):
         self.assertEqual(client.summarize_replay(entry), "매치 X | (리플레이 URL 없음)")
 
 
+INFO_BASE = f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo"
+MD5_INFO = "c" * 32
+
+
+def info_url(match_id):
+    return f"{INFO_BASE}/{match_id}"
+
+
+def info_body(url=URL_NEW, md5=MD5_INFO):
+    return {
+        "replays": [
+            {"url": url, "md5": md5, "create_time": 1780000000},
+            {"url": f"{GCS}/other.replay", "md5": "d" * 32, "create_time": 1780000001},
+        ],
+        "players": [],
+    }
+
+
+class MatchInfoTests(unittest.TestCase):
+    def test_fetch_match_info_url_encoding_timeout_and_proxy_bypass(self):
+        api = FakeApi({f"{INFO_BASE}/MM-A%2FB%20C": j(info_body())})
+        with api.patch() as build_opener:
+            data = client.fetch_match_info(50123, "MM-A/B C", timeout=3)
+        self.assertEqual(data, info_body())
+        self.assertEqual(api.urls, [f"{INFO_BASE}/MM-A%2FB%20C"])
+        build_opener.assert_called_once()
+        proxy_handler = build_opener.call_args.args[0]
+        self.assertEqual(proxy_handler.proxies, {})
+        self.assertEqual(api.opener.open.call_args.kwargs["timeout"], 3)
+
+    def test_fetch_match_info_errors(self):
+        with FakeApi({}).patch(), self.assertRaises(client.ApiRequestError) as ctx:
+            client.fetch_match_info(50123, GUID_NEW)
+        self.assertEqual(ctx.exception.status, 404)
+        with FakeApi({info_url(GUID_NEW): b"not json"}).patch(), self.assertRaises(
+            client.ApiResponseError
+        ):
+            client.fetch_match_info(50123, GUID_NEW)
+
+    def test_resolve_first_replay_url_and_md5(self):
+        self.assertEqual(
+            client.resolve_replay_from_match_info(info_body()), (URL_NEW, MD5_INFO)
+        )
+
+    def test_resolve_skips_invalid_entries_and_keeps_matching_md5(self):
+        info = {
+            "replays": [
+                "junk",
+                {"url": "", "md5": "1" * 32},
+                {"md5": "2" * 32},
+                {"url": "C:/local.replay", "md5": "3" * 32},
+                {"url": URL_MID, "md5": "4" * 32},
+                {"url": URL_OLD, "md5": "5" * 32},
+            ]
+        }
+        self.assertEqual(client.resolve_replay_from_match_info(info), (URL_MID, "4" * 32))
+
+    def test_resolve_url_without_md5(self):
+        info = {"replays": [{"url": URL_MID}]}
+        self.assertEqual(client.resolve_replay_from_match_info(info), (URL_MID, None))
+
+    def test_resolve_falls_back_to_extract_replay_urls(self):
+        info = {"replays": [{"url": ""}], "game": {"replay_download": URL_OLD}}
+        self.assertEqual(client.resolve_replay_from_match_info(info), (URL_OLD, None))
+        self.assertEqual(
+            client.resolve_replay_from_match_info({"x": [URL_MID]}), (URL_MID, None)
+        )
+
+    def test_resolve_nothing_found(self):
+        for info in ({}, {"replays": []}, {"replays": None}, [], None, "x"):
+            self.assertEqual(client.resolve_replay_from_match_info(info), (None, None))
+
+    def test_fill_missing_replay_url(self):
+        api = FakeApi({info_url(GUID_NEW): j(info_body())})
+        entry = {"match_id": GUID_NEW, "url": None, "md5": None}
+        with api.patch():
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+        self.assertEqual((entry["url"], entry["md5"]), (URL_NEW, MD5_INFO))
+
+    def test_fill_does_not_request_when_url_present_or_no_match_id(self):
+        api = FakeApi({})
+        with api.patch():
+            entry = {"match_id": GUID_NEW, "url": URL_OLD, "md5": "0" * 32}
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+            self.assertFalse(client.fill_missing_replay_url(50123, {"match_id": "", "url": None}))
+        self.assertEqual(api.urls, [])
+        self.assertEqual(entry["md5"], "0" * 32)
+
+    def test_fill_keeps_existing_md5_when_info_has_none_and_reports_not_found(self):
+        api = FakeApi({info_url(GUID_NEW): j({"replays": [{"url": URL_NEW}]}),
+                       info_url(GUID_MID): j({"replays": []})})
+        with api.patch():
+            entry = {"match_id": GUID_NEW, "url": None, "md5": "e" * 32}
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+            self.assertEqual((entry["url"], entry["md5"]), (URL_NEW, "e" * 32))
+            empty = {"match_id": GUID_MID, "url": None, "md5": None}
+            self.assertFalse(client.fill_missing_replay_url(50123, empty))
+        self.assertIsNone(empty["url"])
+
+
+class MatchesCliFallbackTests(unittest.TestCase):
+    ARGS = ["matches", "--toon", "oooweiwei", "--port", "50123"]
+
+    def profile(self):
+        # GUID_NEW has no URL (like other players' accounts); GUID_MID keeps its own.
+        data = json.loads(json.dumps(PROFILE))
+        for r in data["replays"]:
+            if r["link"] == GUID_NEW:
+                r["url"] = ""
+            if r["link"] == GUID_OLD:
+                r["url"] = None
+        return data
+
+    def run_cli(self, routes, argv=None):
+        out, err = io.StringIO(), io.StringIO()
+        api = FakeApi(routes)
+        with api.patch(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv or self.ARGS)
+        return code, out.getvalue(), err.getvalue(), api
+
+    def test_missing_urls_resolved_via_playerinfo(self):
+        routes = {
+            PROFILE_URL: j(self.profile()),
+            info_url(GUID_NEW): j(info_body(URL_NEW)),
+            info_url(GUID_OLD): j(info_body(URL_OLD)),
+        }
+        code, out, err, api = self.run_cli(routes)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn(f"리플레이: {URL_NEW}", out)
+        self.assertIn(f"리플레이: {URL_MID}", out)
+        self.assertIn(f"리플레이: {URL_OLD}", out)
+        self.assertEqual(api.urls, [PROFILE_URL, info_url(GUID_NEW), info_url(GUID_OLD)])
+
+    def test_only_limited_entries_trigger_lookups(self):
+        routes = {PROFILE_URL: j(self.profile()), info_url(GUID_NEW): j(info_body(URL_NEW))}
+        code, out, _, api = self.run_cli(routes, self.ARGS + ["--limit", "1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(api.urls, [PROFILE_URL, info_url(GUID_NEW)])
+        self.assertIn(URL_NEW, out)
+
+    def test_fallback_failure_warns_and_continues(self):
+        routes = {PROFILE_URL: j(self.profile()), info_url(GUID_OLD): j({"replays": []})}
+        code, out, err, _ = self.run_cli(routes)  # GUID_NEW lookup -> 404
+        self.assertEqual(code, 0)
+        self.assertIn("경고", err)
+        self.assertIn(GUID_NEW, err)
+        lines = out.splitlines()
+        self.assertIn(f"매치 {GUID_NEW}", lines[1])
+        self.assertIn("(리플레이 URL 없음)", lines[1])
+        self.assertIn(f"리플레이: {URL_MID}", lines[2])
+        self.assertIn("(리플레이 URL 없음)", lines[3])
+
+
 class MatchesCliTests(unittest.TestCase):
     ARGS = ["matches", "--toon", "oooweiwei", "--port", "50123"]
 
