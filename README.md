@@ -121,6 +121,23 @@ python -m scr_collector watch --config targets.json --interval 300 --delay 1.0 -
   한국어 경고를 출력하고 다음 주기에 포트를 다시 찾습니다(종료하지 않음). Ctrl+C를 누르면 `추적을 종료합니다.`를 출력하고 종료 코드 0으로 끝납니다.
 - `--interval`은 0보다 커야 하고 `--delay`는 0 이상이어야 합니다.
 
+## 짧은 경기 건너뛰기 (`--min-duration`)
+
+`download`와 `watch`에 `--min-duration <초>`를 주면, 받은 `.rep` 헤더의 프레임 수(`frames * 0.042`초)로
+경기 길이를 계산해 그보다 짧은 경기는 파일을 삭제하고 SQLite에만 기록합니다(다음 실행에서 다시 받지 않음).
+기본값 0은 사용 안 함이며, 0 이상이어야 합니다. 헤더를 읽을 수 없는 `.rep`(구형 PKWare 포맷, 손상 등)는 그대로 보관합니다.
+`run.bat`은 `--min-duration 180`(3분 미만 제외)으로 실행합니다.
+
+```
+python -m scr_collector download --toon <닉네임> --min-duration 180
+python -m scr_collector watch --once --min-duration 180
+```
+
+```
+건너뜀(짧은 경기 1분 24초): 매치 MM-44DC52CE-EE40-11F1-8309-FA167BDDA520
+완료: 다운로드 2건, 중복 건너뜀 0건, 실패 0건, 짧은 경기 건너뜀 1건
+```
+
 ## 테스트
 
 StarCraft.exe 없이 실행됩니다 (subprocess/urllib 모킹).

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import client, downloader
+from . import client, downloader, replay
 from .config import Target
 from .storage import Storage
 
@@ -27,12 +27,14 @@ class CollectResult:
     duplicates: int = 0
     failed: int = 0
     no_url: int = 0
+    skipped_short: int = 0
 
     def add(self, other: "CollectResult") -> None:
         self.downloaded += other.downloaded
         self.duplicates += other.duplicates
         self.failed += other.failed
         self.no_url += other.no_url
+        self.skipped_short += other.skipped_short
 
 
 @dataclass
@@ -64,12 +66,16 @@ def collect_for_target(
     limit: int,
     out_dir: str | Path,
     timeout: float,
+    min_duration: float = 0.0,
 ) -> CollectResult:
     """Download the not-yet-seen recent replays of one player.
 
     Files go to `<out_dir>/<sanitized toon>/`. Raises `client.ScrClientError`
     when the profile cannot be fetched or parsed; individual replay failures
-    are counted in `failed` (and printed to stderr) without aborting.
+    are counted in `failed` (and printed to stderr) without aborting. With
+    `min_duration` > 0, replays whose header duration is shorter are deleted
+    and recorded in SQLite without a file path (so they are not fetched again);
+    replays whose duration cannot be read are kept.
     """
     profile = client.fetch_aurora_profile(port, toon, gateway=gateway, timeout=timeout)
     replays = client.parse_profile_replays(profile, toon)[:limit]
@@ -101,6 +107,24 @@ def collect_for_target(
             downloader.download_replay(
                 url, dest, expected_md5=entry["md5"], timeout=timeout
             )
+            duration = replay.read_replay_duration(dest) if min_duration > 0 else None
+            if duration is not None and duration < min_duration:
+                dest.unlink(missing_ok=True)
+                storage.record_download(
+                    key,
+                    toon=toon,
+                    gateway=gateway,
+                    map=entry["map"],
+                    result=entry["result"],
+                    md5=entry["md5"],
+                    url=url,
+                    file_path=None,
+                    create_time=entry["create_time"],
+                )
+                result.skipped_short += 1
+                minutes, seconds = divmod(int(duration), 60)
+                print(f"건너뜀(짧은 경기 {minutes}분 {seconds:02d}초): 매치 {key}")
+                continue
             storage.record_download(
                 key,
                 toon=toon,
@@ -128,6 +152,7 @@ def run_round(
     out_dir: str | Path,
     timeout: float,
     delay: float = 1.0,
+    min_duration: float = 0.0,
 ) -> RoundResult:
     """Collect every target once, isolating per-target failures.
 
@@ -141,7 +166,14 @@ def run_round(
             time.sleep(delay)
         try:
             outcome = collect_for_target(
-                port, storage, target.toon, target.gateway, target.limit, out_dir, timeout
+                port,
+                storage,
+                target.toon,
+                target.gateway,
+                target.limit,
+                out_dir,
+                timeout,
+                min_duration,
             )
         except client.ScrClientError as exc:
             round_result.failed += 1
@@ -155,10 +187,13 @@ def run_round(
 
 def format_round_summary(result: RoundResult, now: datetime | None = None) -> str:
     stamp = (now or datetime.now()).strftime("%H:%M:%S")
-    return (
+    summary = (
         f"[{stamp}] 라운드 완료: 대상 {result.targets}명, "
         f"신규 다운로드 {result.downloaded}건, 중복 {result.duplicates}건, 실패 {result.failed}건"
     )
+    if result.skipped_short:
+        summary += f", 짧은 경기 건너뜀 {result.skipped_short}건"
+    return summary
 
 
 def watch(
@@ -170,6 +205,7 @@ def watch(
     interval: float,
     port: int | None = None,
     once: bool = False,
+    min_duration: float = 0.0,
 ) -> int:
     """Run one round (`once`) or poll forever. Returns the process exit code.
 
@@ -201,7 +237,9 @@ def watch(
                     )
 
             if current_port is not None:
-                result = run_round(current_port, storage, targets, out_dir, timeout, delay)
+                result = run_round(
+                    current_port, storage, targets, out_dir, timeout, delay, min_duration
+                )
                 print(format_round_summary(result))
                 if once:
                     return 1 if result.failed else 0

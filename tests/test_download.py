@@ -12,9 +12,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from scr_collector import cli, downloader  # noqa: E402
 from scr_collector.storage import Storage  # noqa: E402
+from test_replay import make_rep  # noqa: E402
 
 BASE = "http://127.0.0.1:50123"
 PROFILE_URL = f"{BASE}/web-api/v2/aurora-profile-by-toon/oooweiwei/30?request_flags=scr_profile"
@@ -751,6 +753,80 @@ class DownloadCliTests(unittest.TestCase):
             (30, 10, "./replays", 30.0, None),
         )
         self.assertEqual(Path(args.db), Path("data") / "state.db")
+
+
+class MinDurationDownloadTests(unittest.TestCase):
+    SHORT = make_rep(2000)  # 84.0s
+    LONG = make_rep(5000, b"reRS")  # 210.0s
+    RAW = BODY_C  # not a recognizable .rep -> kept (fail open)
+    BODIES = {URL_A: SHORT, URL_B: LONG, URL_C: RAW}
+    PROFILE = {
+        "replays": [
+            _replay(GUID_C, URL_C, 1700000300, md5_of(RAW)),
+            _replay(GUID_B, URL_B, 1700000200, md5_of(LONG)),
+            _replay(GUID_A, URL_A, 1700000100, md5_of(SHORT)),
+        ]
+    }
+
+    run_cli = DownloadCliTests.run_cli
+    rep_files = DownloadCliTests.rep_files
+
+    def run_min(self, tmp, *extra):
+        return self.run_cli(tmp, self.BODIES, extra=extra, profile=self.PROFILE)
+
+    def test_short_replay_deleted_recorded_and_not_redownloaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, urlopen = self.run_min(tmp, "--min-duration", "180")
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"건너뜀(짧은 경기 1분 24초): 매치 {GUID_A}", out)
+            self.assertIn("완료: 다운로드 2건, 중복 건너뜀 0건, 실패 0건, 짧은 경기 건너뜀 1건", out)
+            self.assertEqual(len(urlopen.calls), 3)
+            names = self.rep_files(tmp)
+            self.assertEqual(len(names), 2)
+            self.assertFalse(any(n.endswith("AAAAAAAA.rep") for n in names))
+            self.assertFalse(any(n.endswith(".part") for n in names))
+            conn = sqlite3.connect(Path(tmp) / "data" / "state.db")
+            rows = dict(conn.execute("SELECT match_id, file_path FROM replays").fetchall())
+            conn.close()
+            self.assertEqual(set(rows), {GUID_A, GUID_B, GUID_C})
+            self.assertIsNone(rows[GUID_A])
+            self.assertTrue(Path(rows[GUID_B]).is_file())
+            self.assertEqual(Path(rows[GUID_B]).read_bytes(), self.LONG)
+            self.assertTrue(Path(rows[GUID_C]).is_file())
+
+            code, out, err, urlopen = self.run_min(tmp, "--min-duration", "180")
+            self.assertEqual(code, 0, err)
+            self.assertIn("완료: 다운로드 0건, 중복 건너뜀 3건, 실패 0건", out)
+            self.assertNotIn("짧은 경기", out)
+            self.assertEqual(urlopen.calls, [])
+            self.assertEqual(len(self.rep_files(tmp)), 2)
+
+    def test_disabled_by_default_keeps_short_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _ = self.run_min(tmp)
+            self.assertEqual(code, 0, err)
+            self.assertIn("완료: 다운로드 3건, 중복 건너뜀 0건, 실패 0건", out)
+            self.assertNotIn("짧은 경기", out)
+            self.assertEqual(len(self.rep_files(tmp)), 3)
+
+    def test_exact_threshold_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _ = self.run_min(tmp, "--min-duration", "84")
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("짧은 경기", out)
+            self.assertEqual(len(self.rep_files(tmp)), 3)
+
+    def test_negative_min_duration_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, urlopen = self.run_min(tmp, "--min-duration", "-1")
+            self.assertEqual(code, 1)
+            self.assertIn("오류: --min-duration은 0 이상이어야 합니다.", err)
+            self.assertEqual(urlopen.calls, [])
+            self.assertEqual(self.api_urls, [])
+
+    def test_defaults(self):
+        args = cli.build_parser().parse_args(["download", "--toon", "x"])
+        self.assertEqual(args.min_duration, 0.0)
 
 
 if __name__ == "__main__":

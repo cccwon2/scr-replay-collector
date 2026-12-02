@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from scr_collector import cli, client, config, watcher  # noqa: E402
 from scr_collector.storage import Storage  # noqa: E402
 from test_download import GCS, _replay, fake_urlopen, md5_of  # noqa: E402
+from test_replay import make_rep  # noqa: E402
 
 
 def write_config(tmp, content):
@@ -283,6 +284,72 @@ class WatchOnceTests(WatchTestBase):
             ("targets.json", 300.0, 1.0, False, "./replays", None, 30.0),
         )
         self.assertEqual(Path(args.db), Path("data") / "state.db")
+
+
+class MinDurationWatchTests(WatchTestBase):
+    TOONS = ("alpha",)
+    BODIES = {
+        1: make_rep(2000),  # 84.0s -> skipped
+        2: make_rep(5000),  # 210.0s -> kept
+        3: b"not-a-replay" * 50,  # unparseable -> kept
+    }
+
+    def setUp(self):
+        super().setUp()
+        profile = {
+            "replays": [
+                _replay(guid_for("alpha", n), url_for("alpha", n), 1700000000 + n, md5_of(body))
+                for n, body in self.BODIES.items()
+            ]
+        }
+        urlopen = fake_urlopen({url_for("alpha", n): body for n, body in self.BODIES.items()})
+        patches = [
+            mock.patch("scr_collector.client.fetch_aurora_profile", lambda *a, **k: profile),
+            mock.patch("urllib.request.urlopen", urlopen),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.urlopen = urlopen
+
+    def test_short_skipped_recorded_and_not_redownloaded(self):
+        code, out, err = self.run_watch("--once", "--port", "50123", "--min-duration", "180")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"건너뜀(짧은 경기 1분 24초): 매치 {guid_for('alpha', 1)}", out)
+        self.assertRegex(
+            out,
+            r"\[\d\d:\d\d:\d\d\] 라운드 완료: 대상 1명, 신규 다운로드 2건, 중복 0건, 실패 0건, "
+            r"짧은 경기 건너뜀 1건",
+        )
+        names = self.rep_files("alpha")
+        self.assertEqual(len(names), 2)
+        self.assertFalse(any(n.endswith(f"{guid_for('alpha', 1)[3:11]}.rep") for n in names))
+        with Storage(self.tmp / "data" / "state.db") as storage:
+            for n in self.BODIES:
+                self.assertTrue(storage.has_match(guid_for("alpha", n)))
+        self.assertEqual(len(self.urlopen.calls), 3)
+
+        code, out, err = self.run_watch("--once", "--port", "50123", "--min-duration", "180")
+        self.assertEqual(code, 0, err)
+        self.assertIn("신규 다운로드 0건, 중복 3건, 실패 0건", out)
+        self.assertNotIn("짧은 경기", out)
+        self.assertEqual(len(self.urlopen.calls), 3)
+
+    def test_summary_unchanged_when_disabled(self):
+        code, out, err = self.run_watch("--once", "--port", "50123")
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"신규 다운로드 3건, 중복 0건, 실패 0건$")
+        self.assertEqual(len(self.rep_files("alpha")), 3)
+
+    def test_negative_min_duration_exits_1(self):
+        code, _, err = self.run_watch("--once", "--port", "50123", "--min-duration", "-1")
+        self.assertEqual(code, 1)
+        self.assertIn("오류: --min-duration은 0 이상이어야 합니다.", err)
+        self.assertEqual(self.urlopen.calls, [])
+
+    def test_defaults(self):
+        args = cli.build_parser().parse_args(["watch"])
+        self.assertEqual(args.min_duration, 0.0)
 
 
 class WatchLoopTests(WatchTestBase):
