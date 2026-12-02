@@ -85,6 +85,10 @@ def _cmd_matches(args: argparse.Namespace) -> int:
         return 0
     print(f"최근 매치 {len(replays)}건 (toon={args.toon}, gateway={args.gateway})")
     for entry in replays:
+        try:
+            client.fill_missing_replay_url(port, entry, args.timeout)
+        except client.ScrClientError as exc:
+            print(f"경고: 매치 {entry['match_id']}의 리플레이 URL 조회 실패: {exc}", file=sys.stderr)
         print(client.summarize_replay(entry))
     return 0
 

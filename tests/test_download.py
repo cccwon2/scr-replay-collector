@@ -329,8 +329,9 @@ PROFILE = {
 
 
 class FakeProfileApi:
-    def __init__(self, profile, url=PROFILE_URL):
+    def __init__(self, profile, url=PROFILE_URL, extra=None):
         self.url = url
+        self.extra = extra or {}
         self.opener = mock.Mock()
         self.opener.open = mock.Mock(side_effect=self._open)
         self.profile = profile
@@ -338,10 +339,14 @@ class FakeProfileApi:
 
     def _open(self, url, timeout=None):
         self.urls.append(url)
-        if url != self.url:
+        if url == self.url:
+            payload = self.profile
+        elif url in self.extra:
+            payload = self.extra[url]
+        else:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         resp = mock.MagicMock()
-        resp.read.return_value = json.dumps(self.profile, ensure_ascii=False).encode("utf-8")
+        resp.read.return_value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
         return resp
@@ -351,7 +356,7 @@ class FakeProfileApi:
 
 
 class DownloadCliTests(unittest.TestCase):
-    def run_cli(self, tmp, routes, extra=(), profile=PROFILE):
+    def run_cli(self, tmp, routes, extra=(), profile=PROFILE, info=None):
         out, err = io.StringIO(), io.StringIO()
         argv = [
             "download", "--toon", "oooweiwei", "--port", "50123",
@@ -359,9 +364,11 @@ class DownloadCliTests(unittest.TestCase):
             *extra,
         ]
         urlopen = fake_urlopen(routes)
-        with FakeProfileApi(profile).patch(), mock.patch("urllib.request.urlopen", urlopen), \
+        api = FakeProfileApi(profile, extra=info)
+        with api.patch(), mock.patch("urllib.request.urlopen", urlopen), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(argv)
+        self.api_urls = api.urls
         return code, out.getvalue(), err.getvalue(), urlopen
 
     ROUTES = {URL_A: BODY_A, URL_B: BODY_B, URL_C: BODY_C}
@@ -456,6 +463,93 @@ class DownloadCliTests(unittest.TestCase):
             self.assertIn("완료: 다운로드 1건, 중복 건너뜀 0건, 실패 0건", out)
             self.assertIn("URL 없음 1건", out)
             self.assertEqual([c[0] for c in urlopen.calls], [URL_B])
+            with Storage(Path(tmp) / "data" / "state.db") as s:
+                self.assertFalse(s.has_match(GUID_A))
+
+    def info_routes(self, **replays):
+        return {
+            f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/{guid}": {
+                "replays": [{"url": url, "md5": md5, "create_time": 1}]
+            }
+            for guid, (url, md5) in replays.items()
+        }
+
+    def no_url_profile(self):
+        return {
+            "replays": [
+                {"link": GUID_B, "create_time": 1700000200, "attributes": {"map_title": "m"}},
+                {"link": GUID_A, "url": "", "create_time": 1700000100,
+                 "attributes": {"map_title": "m"}},
+            ]
+        }
+
+    def test_missing_urls_resolved_via_playerinfo_with_md5_check(self):
+        info = self.info_routes(**{GUID_A: (URL_A, md5_of(BODY_A)), GUID_B: (URL_B, md5_of(BODY_B))})
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, urlopen = self.run_cli(
+                tmp, self.ROUTES, profile=self.no_url_profile(), info=info
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("완료: 다운로드 2건, 중복 건너뜀 0건, 실패 0건", out)
+            self.assertEqual([c[0] for c in urlopen.calls], [URL_B, URL_A])
+            with Storage(Path(tmp) / "data" / "state.db") as s:
+                self.assertTrue(s.has_match(GUID_A) and s.has_match(GUID_B))
+            conn = sqlite3.connect(Path(tmp) / "data" / "state.db")
+            row = conn.execute("SELECT url, md5 FROM replays WHERE match_id = ?", (GUID_A,)).fetchone()
+            conn.close()
+            self.assertEqual(row, (URL_A, md5_of(BODY_A)))
+
+    def test_playerinfo_md5_mismatch_is_a_failure(self):
+        info = self.info_routes(**{GUID_A: (URL_A, "0" * 32), GUID_B: (URL_B, md5_of(BODY_B))})
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _ = self.run_cli(
+                tmp, self.ROUTES, profile=self.no_url_profile(), info=info
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("다운로드 1건, 중복 건너뜀 0건, 실패 1건", out)
+
+    def test_already_downloaded_matches_never_call_playerinfo(self):
+        info = self.info_routes(**{GUID_A: (URL_A, md5_of(BODY_A)), GUID_B: (URL_B, md5_of(BODY_B))})
+        with tempfile.TemporaryDirectory() as tmp:
+            with Storage(Path(tmp) / "data" / "state.db") as s:
+                s.record_download(GUID_A)
+            with mock.patch.object(
+                cli.client, "fetch_match_info", wraps=cli.client.fetch_match_info
+            ) as fetch:
+                code, out, err, urlopen = self.run_cli(
+                    tmp, self.ROUTES, profile=self.no_url_profile(), info=info
+                )
+            self.assertEqual(code, 0, err)
+            self.assertIn("다운로드 1건, 중복 건너뜀 1건, 실패 0건", out)
+            self.assertEqual([c.args[1] for c in fetch.call_args_list], [GUID_B])
+            self.assertEqual(
+                [u for u in self.api_urls if "playerinfo" in u],
+                [f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/{GUID_B}"],
+            )
+
+            code, out, _, urlopen = self.run_cli(
+                tmp, self.ROUTES, profile=self.no_url_profile(), info=info
+            )
+            self.assertIn("다운로드 0건, 중복 건너뜀 2건, 실패 0건", out)
+            self.assertEqual([u for u in self.api_urls if "playerinfo" in u], [])
+            self.assertEqual(urlopen.calls, [])
+
+    def test_entries_with_url_do_not_call_playerinfo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, _, _ = self.run_cli(tmp, self.ROUTES)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u in self.api_urls if "playerinfo" in u], [])
+
+    def test_playerinfo_failure_warns_and_skips_without_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, urlopen = self.run_cli(
+                tmp, self.ROUTES, profile=self.no_url_profile(), info={}
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("경고", err)
+            self.assertIn("완료: 다운로드 0건, 중복 건너뜀 0건, 실패 0건", out)
+            self.assertIn("URL 없음 2건", out)
+            self.assertEqual(urlopen.calls, [])
             with Storage(Path(tmp) / "data" / "state.db") as s:
                 self.assertFalse(s.has_match(GUID_A))
 

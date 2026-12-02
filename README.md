@@ -72,6 +72,8 @@ python -m scr_collector download --toon <닉네임> --gateway 30 --limit 10 --ou
 ```
 
 다운로드가 하나라도 실패하면 나머지는 계속 시도한 뒤 종료 코드 1로 끝납니다 (실패한 매치는 DB에 기록되지 않아 다음 실행에서 재시도).
+
+다른 플레이어 계정처럼 프로필에 리플레이 `url`이 비어 있으면, 새 매치에 한해 `/web-api/v1/matchmaker-gameinfo-playerinfo/{match_id}`로 URL/MD5를 보충합니다 (`matches`, `download`, `watch` 공통).
 `replays/`와 `data/`는 `.gitignore`에 포함되어 있습니다.
 
 ## Step 4: 여러 플레이어 주기 추적 (`watch`)

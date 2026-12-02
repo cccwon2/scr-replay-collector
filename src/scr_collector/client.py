@@ -17,6 +17,7 @@ PROBE_TIMEOUT = 2.0
 API_TIMEOUT = 10.0
 REPLAY_EXTENSIONS = (".replay", ".rep")
 AURORA_PROFILE_PATH = "/web-api/v2/aurora-profile-by-toon/{toon}/{gateway}"
+MATCH_INFO_PATH = "/web-api/v1/matchmaker-gameinfo-playerinfo/{match_id}"
 
 
 class ScrClientError(Exception):
@@ -281,6 +282,57 @@ def fetch_aurora_profile(
                 f"플레이어 '{toon}'을(를) 찾을 수 없습니다. ({exc})", status=404
             ) from exc
         raise
+
+
+def fetch_match_info(port: int, match_id: str, timeout: float = API_TIMEOUT) -> Any:
+    """Fetch `/v1/matchmaker-gameinfo-playerinfo/{match_id}` (includes `replays[].url`/`md5`).
+
+    Used as a fallback for matches whose aurora-profile replay entry has no URL.
+    """
+    return _get_json(port, MATCH_INFO_PATH.format(match_id=_quote(match_id)), timeout)
+
+
+def _is_http_url(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith(("http://", "https://"))
+
+
+def resolve_replay_from_match_info(info: Any) -> tuple[str | None, str | None]:
+    """Pick `(url, md5)` from a match-info payload; `(None, None)` when no URL is found.
+
+    Prefers the first `info["replays"]` item with a valid http(s) `url` (its
+    `md5` is returned when it is a string), else falls back to
+    `extract_replay_urls(info)` with no MD5.
+    """
+    if not isinstance(info, dict):
+        return None, None
+    for replay in _dicts(info.get("replays")):
+        url = replay.get("url")
+        if _is_http_url(url):
+            md5 = replay.get("md5")
+            return url.strip(), md5 if isinstance(md5, str) and md5 else None
+    found = extract_replay_urls(info)
+    return (found[0], None) if found else (None, None)
+
+
+def fill_missing_replay_url(port: int, entry: dict[str, Any], timeout: float = API_TIMEOUT) -> bool:
+    """Populate `entry["url"]`/`entry["md5"]` from match info when the URL is missing.
+
+    Returns True if the entry has a URL afterwards. Makes no request when the
+    URL is already set or there is no `match_id`. Raises ScrClientError when
+    the lookup fails.
+    """
+    if entry.get("url"):
+        return True
+    match_id = entry.get("match_id")
+    if not match_id:
+        return False
+    url, md5 = resolve_replay_from_match_info(fetch_match_info(port, match_id, timeout))
+    if not url:
+        return False
+    entry["url"] = url
+    if md5:
+        entry["md5"] = md5
+    return True
 
 
 def _is_replay_url(value: str) -> bool:

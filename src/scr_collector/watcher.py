@@ -87,6 +87,12 @@ def collect_for_target(
             result.duplicates += 1
             continue
         if not url:
+            try:
+                client.fill_missing_replay_url(port, entry, timeout)
+            except client.ScrClientError as exc:
+                print(f"경고: 매치 {key}의 리플레이 URL 조회 실패: {exc}", file=sys.stderr)
+            url = entry["url"]
+        if not url:
             result.no_url += 1
             print(f"건너뜀: 리플레이 URL이 없습니다. (매치 {key})", file=sys.stderr)
             continue
