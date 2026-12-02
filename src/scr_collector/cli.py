@@ -51,9 +51,13 @@ def _cmd_matches(args: argparse.Namespace) -> int:
         port = args.port
         if port is None:
             port, _ = client.detect_port(timeout=client.PROBE_TIMEOUT)
-        payload = client.fetch_player_matches(
+        profile = client.fetch_aurora_profile(
             port, args.toon, gateway=args.gateway, timeout=args.timeout
         )
+        if args.raw:
+            print(_dump(profile))
+            return 0
+        replays = client.parse_profile_replays(profile, args.toon)[: args.limit]
     except client.ProcessNotFoundError:
         print(
             "오류: StarCraft.exe가 실행 중이지 않습니다. "
@@ -65,49 +69,22 @@ def _cmd_matches(args: argparse.Namespace) -> int:
         print(f"오류: {exc}", file=sys.stderr)
         return 1
     except client.ApiRequestError as exc:
-        print(f"오류: 매치 목록 요청에 실패했습니다. {exc}", file=sys.stderr)
+        print(f"오류: 프로필 요청에 실패했습니다. {exc}", file=sys.stderr)
         return 1
     except client.ApiResponseError as exc:
-        print(f"오류: 매치 목록 응답을 해석하지 못했습니다. {exc}", file=sys.stderr)
+        print(f"오류: 프로필 응답을 해석하지 못했습니다. {exc}", file=sys.stderr)
         return 1
     except client.ScrClientError as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 1
 
-    matches = client.parse_match_list(payload)[: args.limit]
-
-    if args.raw:
-        print("# matchmaker-gameinfo-by-toon")
-        print(_dump(payload))
-        if not matches:
-            return 0
-        first = matches[0]["match_id"]
-        try:
-            info = client.fetch_match_info(port, first, timeout=args.timeout)
-        except client.ScrClientError as exc:
-            print(f"오류: 매치 {first} 상세 요청에 실패했습니다. {exc}", file=sys.stderr)
-            return 1
-        print(f"# matchmaker-gameinfo-playerinfo ({first})")
-        print(_dump(info))
+    if not replays:
+        print(f"'{args.toon}'의 최근 리플레이가 없습니다.")
         return 0
-
-    if not matches:
-        print(f"'{args.toon}'의 최근 매치가 없습니다.")
-        return 0
-
-    print(f"최근 매치 {len(matches)}건 (toon={args.toon}, gateway={args.gateway})")
-    failed = 0
-    for match in matches:
-        match_id = match["match_id"]
-        try:
-            info = client.fetch_match_info(port, match_id, timeout=args.timeout)
-        except client.ScrClientError as exc:
-            failed += 1
-            print(f"매치 {match_id} | 상세 조회 실패: {exc}")
-            print(f"오류: 매치 {match_id} 상세 요청에 실패했습니다. {exc}", file=sys.stderr)
-            continue
-        print(client.summarize_match(match_id, info, match["raw"]))
-    return 1 if failed else 0
+    print(f"최근 매치 {len(replays)}건 (toon={args.toon}, gateway={args.gateway})")
+    for entry in replays:
+        print(client.summarize_replay(entry))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -129,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=client.API_TIMEOUT, help="요청 타임아웃(초)"
     )
     matches.add_argument(
-        "--raw", action="store_true", help="원본 JSON 출력 (매치 목록 + 첫 매치 상세)"
+        "--raw", action="store_true", help="aurora-profile 원본 JSON 출력 (실제 스키마 확인용)"
     )
     matches.set_defaults(func=_cmd_matches)
     return parser

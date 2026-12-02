@@ -15,14 +15,8 @@ HOST = "127.0.0.1"
 GATEWAY_PATHS = ("/web-api/v1/gateway", "/v1/gateway")
 PROBE_TIMEOUT = 2.0
 API_TIMEOUT = 10.0
-MATCHES_PATHS = (
-    "/web-api/v1/matchmaker-gameinfo-by-toon/{toon}/{gateway}/{game_mode}/{season}",
-    "/v1/matchmaker-gameinfo-by-toon/{toon}/{gateway}/{game_mode}/{season}",
-)
-MATCH_INFO_PATHS = (
-    "/web-api/v1/matchmaker-gameinfo-playerinfo/{match_id}",
-    "/v1/matchmaker-gameinfo-playerinfo/{match_id}",
-)
+REPLAY_EXTENSIONS = (".replay", ".rep")
+AURORA_PROFILE_PATH = "/web-api/v2/aurora-profile-by-toon/{toon}/{gateway}"
 
 
 class ScrClientError(Exception):
@@ -262,46 +256,25 @@ def _get_json(
     return _decode_json(body)
 
 
-def _get_json_with_fallback(
-    port: int, paths: tuple[str, ...], timeout: float, host: str = HOST
-) -> Any:
-    """Try each path in order; fall through to the next only on HTTP errors."""
-    last_error: ApiRequestError | None = None
-    for path in paths:
-        try:
-            return _get_json(port, path, timeout, host)
-        except ApiRequestError as exc:
-            if exc.status is None:
-                raise
-            last_error = exc
-    assert last_error is not None
-    raise last_error
-
-
 def _quote(value: object) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
-def fetch_player_matches(
+def fetch_aurora_profile(
     port: int,
     toon: str,
     gateway: int = 30,
-    game_mode: int = 1,
-    season: int = 0,
+    request_flags: str = "scr_profile",
     timeout: float = API_TIMEOUT,
 ) -> Any:
-    """Fetch the raw match list of `toon` (nickname) from the local web API."""
-    paths = tuple(
-        p.format(
-            toon=_quote(toon),
-            gateway=_quote(gateway),
-            game_mode=_quote(game_mode),
-            season=_quote(season),
-        )
-        for p in MATCHES_PATHS
-    )
+    """Fetch the aurora profile of `toon` (nickname): `game_results` and `replays`.
+
+    Raises PlayerNotFoundError on HTTP 404.
+    """
+    path = AURORA_PROFILE_PATH.format(toon=_quote(toon), gateway=_quote(gateway))
+    path += "?" + urllib.parse.urlencode({"request_flags": request_flags})
     try:
-        return _get_json_with_fallback(port, paths, timeout)
+        return _get_json(port, path, timeout)
     except ApiRequestError as exc:
         if exc.status == 404:
             raise PlayerNotFoundError(
@@ -310,102 +283,10 @@ def fetch_player_matches(
         raise
 
 
-def fetch_match_info(port: int, match_id: Any, timeout: float = API_TIMEOUT) -> Any:
-    """Fetch the raw match-info (player info) payload for `match_id`."""
-    paths = tuple(p.format(match_id=_quote(match_id)) for p in MATCH_INFO_PATHS)
-    return _get_json_with_fallback(port, paths, timeout)
-
-
-MATCH_ID_KEYS = (
-    "match_id",
-    "matchmaker_game_id",
-    "matchmaker_match_id",
-    "game_id",
-    "matchId",
-    "gameId",
-    "id",
-)
-MATCH_LIST_KEYS = (
-    "matches",
-    "games",
-    "game_infos",
-    "matchmaker_games",
-    "matchmaker_game_infos",
-    "replays",
-    "data",
-)
-MAP_KEYS = ("map_name", "mapName", "map", "map_title")
-TIME_KEYS = (
-    "timestamp",
-    "game_time",
-    "start_time",
-    "started_at",
-    "created_at",
-    "created",
-    "date",
-    "time",
-    "end_time",
-)
-RESULT_KEYS = ("result", "outcome", "game_result", "winner", "win")
-
-
-def _match_id_of(item: Any) -> str | None:
-    if isinstance(item, bool):
-        return None
-    if isinstance(item, (int, str)) and str(item) != "":
-        return str(item)
-    if isinstance(item, dict):
-        for key in MATCH_ID_KEYS:
-            value = item.get(key)
-            if isinstance(value, (int, str)) and not isinstance(value, bool) and str(value):
-                return str(value)
-    return None
-
-
-def _match_items(payload: Any) -> list[Any]:
-    if isinstance(payload, list):
-        return payload
-    if not isinstance(payload, dict):
-        return []
-    for key in MATCH_LIST_KEYS:
-        if isinstance(payload.get(key), (list, dict)):
-            found = _match_items(payload[key])
-            if found:
-                return found
-    lists = [v for v in payload.values() if isinstance(v, list) and v]
-    if lists:
-        dict_lists = [v for v in lists if all(isinstance(e, dict) for e in v)]
-        return (dict_lists or lists)[0]
-    if payload and all(isinstance(v, dict) for v in payload.values()):
-        items = []
-        for key, value in payload.items():
-            entry = dict(value)
-            if _match_id_of(entry) is None:
-                entry["match_id"] = key
-            items.append(entry)
-        return items
-    return []
-
-
-def parse_match_list(payload: Any) -> list[dict[str, Any]]:
-    """Normalize a match-list payload into `[{"match_id": str, "raw": item}, ...]`.
-
-    Tolerates a bare list, a dict wrapping a list, a dict of dicts keyed by match
-    ID, and items that are plain IDs. Items without a usable ID are skipped.
-    """
-    matches = []
-    for item in _match_items(payload):
-        match_id = _match_id_of(item)
-        if match_id is not None:
-            matches.append({"match_id": match_id, "raw": item})
-    return matches
-
-
 def _is_replay_url(value: str) -> bool:
     if not value.lower().startswith(("http://", "https://")):
         return False
-    path = urllib.parse.urlsplit(value).path
-    return path.lower().endswith(".rep")
+    return urllib.parse.urlsplit(value).path.lower().endswith(REPLAY_EXTENSIONS)
 
 
 def _is_replay_url_key(key: str) -> bool:
@@ -414,17 +295,13 @@ def _is_replay_url_key(key: str) -> bool:
 
 
 def extract_replay_urls(payload: Any) -> list[str]:
-    """Recursively collect replay download URLs from a match-info payload.
+    """Recursively collect replay download URLs from an arbitrary JSON payload.
 
-    A string counts when it is an http(s) URL whose path ends in `.rep`, or when
-    it is an http(s) URL stored under a replay-URL-like key (e.g. `replay_url`).
-    Order is preserved and duplicates removed.
+    A string counts when it is an http(s) URL whose path ends in `.replay` or
+    `.rep`, or an http(s) URL stored under a replay-URL-like key (e.g.
+    `replay_url`). Order is preserved and duplicates removed.
     """
     urls: list[str] = []
-
-    def add(value: str) -> None:
-        if value not in urls:
-            urls.append(value)
 
     def walk(node: Any, key: str = "") -> None:
         if isinstance(node, str):
@@ -432,7 +309,8 @@ def extract_replay_urls(payload: Any) -> list[str]:
             if value.lower().startswith(("http://", "https://")) and (
                 _is_replay_url(value) or _is_replay_url_key(key)
             ):
-                add(value)
+                if value not in urls:
+                    urls.append(value)
         elif isinstance(node, dict):
             for k, v in node.items():
                 walk(v, str(k))
@@ -444,34 +322,125 @@ def extract_replay_urls(payload: Any) -> list[str]:
     return urls
 
 
-def find_first_value(payload: Any, keys: tuple[str, ...]) -> Any:
-    """Breadth-first search for the first scalar value under any of `keys` (in priority order)."""
-    for wanted in keys:
-        queue = [payload]
-        while queue:
-            node = queue.pop(0)
-            if isinstance(node, dict):
-                value = node.get(wanted)
-                if isinstance(value, (str, int, float, bool)) and value != "":
-                    return value
-                queue.extend(v for v in node.values() if isinstance(v, (dict, list)))
-            elif isinstance(node, list):
-                queue.extend(v for v in node if isinstance(v, (dict, list)))
-    return None
+def clean_text(value: Any) -> str:
+    """Strip ASCII control chars (StarCraft color codes such as \x07) and whitespace."""
+    return "".join(c for c in str(value) if ord(c) >= 0x20).strip()
 
 
-def summarize_match(
-    match_id: str, info: Any, list_item: Any = None, replay_urls: list[str] | None = None
-) -> str:
-    """Build a concise Korean one-line summary of a match."""
-    if replay_urls is None:
-        replay_urls = extract_replay_urls(info)
-    parts = [f"매치 {match_id}"]
-    for label, keys in (("맵", MAP_KEYS), ("시각", TIME_KEYS), ("결과", RESULT_KEYS)):
-        value = find_first_value(info, keys)
-        if value is None and list_item is not None:
-            value = find_first_value(list_item, keys)
-        if value is not None:
-            parts.append(f"{label}={value}")
-    parts.append(f"리플레이: {replay_urls[0]}" if replay_urls else "(리플레이 URL 없음)")
+def _split_csv(value: Any) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return []
+    return [clean_text(part) for part in value.split(",")]
+
+
+def _race_of(entry: dict[str, Any]) -> str:
+    attrs = entry.get("attributes")
+    race = attrs.get("race") if isinstance(attrs, dict) else None
+    return clean_text(race) if isinstance(race, str) else ""
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [e for e in value if isinstance(e, dict)] if isinstance(value, list) else []
+
+
+def _create_time(entry: dict[str, Any]) -> int | float:
+    value = entry.get("create_time")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return value
+
+
+def parse_profile_replays(profile: Any, toon: str | None = None) -> list[dict[str, Any]]:
+    """Turn an aurora profile into replay entries, newest first.
+
+    Each `profile["replays"]` item is joined by `link` to
+    `profile["game_results"][].match_guid`. Returned dicts have: `match_id`,
+    `url`, `md5`, `create_time`, `map`, `players` (list of
+    `{"toon", "race", "result"}`) and `result` (the result of `toon`, matched
+    case-insensitively, or None when unknown). Players come from `game_results`
+    when the match is found there, else from the replay's comma-separated
+    `replay_player_names` / `replay_player_races` attributes.
+    """
+    if not isinstance(profile, dict):
+        raise ApiResponseError("예상하지 못한 프로필 응답 형식입니다.")
+
+    results_by_guid = {
+        r["match_guid"]: r
+        for r in _dicts(profile.get("game_results"))
+        if isinstance(r.get("match_guid"), str)
+    }
+    wanted = clean_text(toon).casefold() if toon else None
+
+    entries = []
+    for replay in _dicts(profile.get("replays")):
+        attrs = replay.get("attributes")
+        attrs = attrs if isinstance(attrs, dict) else {}
+        game = results_by_guid.get(replay.get("link"), {})
+        game_attrs = game.get("attributes")
+        game_attrs = game_attrs if isinstance(game_attrs, dict) else {}
+
+        players = [
+            {
+                "toon": clean_text(p.get("toon", "")),
+                "race": _race_of(p),
+                "result": p.get("result") if isinstance(p.get("result"), str) else None,
+            }
+            for p in _dicts(game.get("players"))
+            if clean_text(p.get("toon") or "")
+        ]
+        if not players:
+            names = _split_csv(attrs.get("replay_player_names"))
+            races = _split_csv(attrs.get("replay_player_races"))
+            players = [
+                {
+                    "toon": name,
+                    "race": races[i] if i < len(races) else "",
+                    "result": None,
+                }
+                for i, name in enumerate(names)
+            ]
+
+        result = None
+        if wanted is not None:
+            for p in players:
+                if p["toon"].casefold() == wanted and p["result"]:
+                    result = p["result"]
+                    break
+
+        url = replay.get("url")
+        if not (isinstance(url, str) and url.strip()):
+            found = extract_replay_urls(replay)
+            url = found[0] if found else None
+
+        map_name = attrs.get("map_title") or game_attrs.get("mapName") or ""
+        link = replay.get("link")
+        entries.append(
+            {
+                "match_id": link if isinstance(link, str) else "",
+                "url": url,
+                "md5": replay.get("md5"),
+                "create_time": replay.get("create_time"),
+                "map": clean_text(map_name),
+                "players": players,
+                "result": result,
+            }
+        )
+    entries.sort(key=lambda e: _create_time(e), reverse=True)
+    return entries
+
+
+def summarize_replay(entry: dict[str, Any]) -> str:
+    """Build a concise Korean one-line summary of a parsed replay entry."""
+    parts = [f"매치 {entry['match_id'] or '(ID 없음)'}"]
+    if entry["map"]:
+        parts.append(f"맵={entry['map']}")
+    if entry["players"]:
+        names = [
+            f"{p['toon']}({p['race'][:1].upper()})" if p["race"] else p["toon"]
+            for p in entry["players"]
+        ]
+        parts.append("플레이어=" + " vs ".join(names))
+    if entry["result"]:
+        parts.append(f"결과={entry['result']}")
+    parts.append(f"리플레이: {entry['url']}" if entry["url"] else "(리플레이 URL 없음)")
     return " | ".join(parts)

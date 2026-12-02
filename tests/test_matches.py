@@ -14,22 +14,81 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from scr_collector import cli, client  # noqa: E402
 
 BASE = "http://127.0.0.1:50123"
-REP_URL = "https://example.com/replays/abc123.rep"
+GCS = "https://storage.googleapis.com/starcraft-user-uploads-prod/S1-replays"
+GUID_NEW = "MM-44DC52CE-EE40-11F1-8309-FA167BDDA520"
+GUID_MID = "MM-11111111-EE40-11F1-8309-FA167BDDA520"
+GUID_OLD = "MM-22222222-EE40-11F1-8309-FA167BDDA520"
+URL_NEW = f"{GCS}/2026/05/abc.replay"
+URL_MID = f"{GCS}/2026/05/mid.replay"
+URL_OLD = f"{GCS}/2026/04/old.replay"
 
-MATCH_LIST = {
-    "matches": [
-        {"match_id": 111, "map_name": "Fighting Spirit", "result": "win"},
-        {"match_id": 222, "map_name": "Circuit Breaker"},
-        {"match_id": 333},
-    ]
+# Replays are intentionally not in create_time order.
+PROFILE = {
+    "replays": [
+        {
+            "link": GUID_OLD,
+            "url": URL_OLD,
+            "md5": "0" * 32,
+            "create_time": 1700000000,
+            "attributes": {
+                "map_title": "\x07Fighting \x05Spirit",
+                "replay_player_names": "oooweiwei,Rival",
+                "replay_player_races": "Terran,Protoss",
+                "replay_result": "1",
+            },
+        },
+        {
+            "link": GUID_NEW,
+            "url": URL_NEW,
+            "md5": "a" * 32,
+            "create_time": 1780000000,
+            "attributes": {
+                "map_title": "\x07Backrooms \x051.1",
+                "replay_player_names": "oooweiwei,PlutoV2.0",
+                "replay_player_races": "Zerg,Zerg",
+                "replay_result": "1",
+            },
+        },
+        {
+            "link": GUID_MID,
+            "url": URL_MID,
+            "md5": "b" * 32,
+            "create_time": 1750000000,
+            "attributes": {
+                "map_title": "Circuit Breaker",
+                "replay_player_names": "Other,oooweiwei",
+                "replay_player_races": "Protoss,Terran",
+            },
+        },
+    ],
+    "game_results": [
+        {
+            "match_guid": GUID_NEW,
+            "create_time": 1780000000,
+            "attributes": {"mapName": "\x07Backrooms \x051.1"},
+            "players": [
+                {"toon": "oooweiwei", "result": "win", "attributes": {"race": "zerg"}},
+                {"toon": "PlutoV2.0", "result": "loss", "attributes": {"race": "zerg"}},
+            ],
+        },
+        {
+            "match_guid": GUID_MID,
+            "create_time": 1750000000,
+            "attributes": {"mapName": "Circuit Breaker"},
+            "players": [
+                {"toon": "Other", "result": "win", "attributes": {"race": "protoss"}},
+                {"toon": "OOOWEIWEI", "result": "loss", "attributes": {"race": "terran"}},
+            ],
+        },
+        {
+            "match_guid": "MM-NOT-IN-REPLAYS",
+            "create_time": 1790000000,
+            "attributes": {"mapName": "Ignored"},
+            "players": [],
+        },
+    ],
 }
-INFO_WITH_REPLAY = {
-    "map": "Fighting Spirit",
-    "timestamp": "2026-01-02T03:04:05Z",
-    "players": [{"toon": "x", "result": "win"}],
-    "replay": {"download": {"url": REP_URL}},
-}
-INFO_WITHOUT_REPLAY = {"map": "Circuit Breaker", "players": []}
+PROFILE_URL = f"{BASE}/web-api/v2/aurora-profile-by-toon/oooweiwei/30?request_flags=scr_profile"
 
 
 class FakeResponse:
@@ -73,12 +132,10 @@ class FakeApi:
 
 
 class ExtractReplayUrlsTests(unittest.TestCase):
-    def test_found_in_nested_structure(self):
-        self.assertEqual(client.extract_replay_urls(INFO_WITH_REPLAY), [REP_URL])
-
-    def test_found_with_query_string_and_uppercase_extension(self):
-        url = "http://cdn.example.com/a/B.REP?token=1"
-        self.assertEqual(client.extract_replay_urls([{"x": [url]}]), [url])
+    def test_replay_and_rep_extensions(self):
+        self.assertEqual(client.extract_replay_urls({"a": [{"u": URL_NEW}]}), [URL_NEW])
+        rep = "https://e.com/a/B.REP?token=1"
+        self.assertEqual(client.extract_replay_urls([rep]), [rep])
 
     def test_found_under_replay_url_like_key(self):
         url = "https://example.com/download/42"
@@ -86,153 +143,195 @@ class ExtractReplayUrlsTests(unittest.TestCase):
         self.assertEqual(client.extract_replay_urls(payload), [url])
 
     def test_dedup_and_order(self):
-        a, b = "https://e.com/a.rep", "https://e.com/b.rep"
-        self.assertEqual(client.extract_replay_urls({"p": [a, b, a]}), [a, b])
+        self.assertEqual(
+            client.extract_replay_urls({"p": [URL_OLD, URL_NEW, URL_OLD]}), [URL_OLD, URL_NEW]
+        )
 
-    def test_missing(self):
-        self.assertEqual(client.extract_replay_urls(INFO_WITHOUT_REPLAY), [])
+    def test_missing_or_non_http(self):
+        self.assertEqual(client.extract_replay_urls({"m": "x"}), [])
         self.assertEqual(client.extract_replay_urls(None), [])
         self.assertEqual(client.extract_replay_urls("https://e.com/page.html"), [])
-
-    def test_non_http_rep_ignored(self):
-        self.assertEqual(client.extract_replay_urls({"f": "C:/replays/a.rep"}), [])
-        self.assertEqual(client.extract_replay_urls({"f": "a.rep"}), [])
+        self.assertEqual(client.extract_replay_urls({"f": "C:/replays/a.replay"}), [])
 
 
-class ParseMatchListTests(unittest.TestCase):
-    def ids(self, payload):
-        return [m["match_id"] for m in client.parse_match_list(payload)]
-
-    def test_wrapped_list(self):
-        self.assertEqual(self.ids(MATCH_LIST), ["111", "222", "333"])
-
-    def test_bare_list_and_plain_ids(self):
-        self.assertEqual(self.ids([{"id": 1}, {"game_id": "2"}, 3, "4"]), ["1", "2", "3", "4"])
-
-    def test_unknown_wrapper_key(self):
-        self.assertEqual(self.ids({"foo": [{"match_id": 7}]}), ["7"])
-
-    def test_dict_of_dicts_keyed_by_id(self):
-        self.assertEqual(self.ids({"9": {"map": "A"}, "8": {"map": "B"}}), ["9", "8"])
-
-    def test_skips_items_without_id_and_empty(self):
-        self.assertEqual(self.ids([{"map": "A"}, {"match_id": 5}]), ["5"])
-        self.assertEqual(self.ids({}), [])
-        self.assertEqual(self.ids([]), [])
-        self.assertEqual(self.ids(None), [])
-
-
-class FetchTests(unittest.TestCase):
-    def test_nickname_is_url_encoded(self):
-        nick = "한글 닉/네임?#"
-        api = FakeApi({})
-        with api.patch(), self.assertRaises(client.PlayerNotFoundError):
-            client.fetch_player_matches(50123, nick)
-        encoded = (
-            "%ED%95%9C%EA%B8%80%20%EB%8B%89%2F%EB%84%A4%EC%9E%84%3F%23"
-        )
-        self.assertEqual(
-            api.urls[0], f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/{encoded}/30/1/0"
-        )
-
-    def test_match_list_url_and_params(self):
-        url = f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/10/2/5"
-        api = FakeApi({url: j(MATCH_LIST)})
+class FetchAuroraProfileTests(unittest.TestCase):
+    def test_url_params_timeout_and_proxy_bypass(self):
+        api = FakeApi({PROFILE_URL: j(PROFILE)})
         with api.patch() as build_opener:
-            data = client.fetch_player_matches(
-                50123, "bob", gateway=10, game_mode=2, season=5, timeout=3.0
-            )
-        self.assertEqual(data, MATCH_LIST)
-        self.assertEqual(api.urls, [url])
+            data = client.fetch_aurora_profile(50123, "oooweiwei", timeout=3.0)
+        self.assertEqual(data, PROFILE)
+        self.assertEqual(api.urls, [PROFILE_URL])
         self.assertEqual(api.opener.open.call_args[1]["timeout"], 3.0)
         (handler,) = build_opener.call_args[0]
         self.assertIsInstance(handler, urllib.request.ProxyHandler)
         self.assertEqual(handler.proxies, {})
 
-    def test_match_list_falls_back_to_legacy_path(self):
-        url = f"{BASE}/v1/matchmaker-gameinfo-by-toon/bob/30/1/0"
-        api = FakeApi({url: j(MATCH_LIST)})
+    def test_gateway_and_flags(self):
+        url = f"{BASE}/web-api/v2/aurora-profile-by-toon/bob/45?request_flags=x"
+        api = FakeApi({url: j({})})
         with api.patch():
-            client.fetch_player_matches(50123, "bob")
+            client.fetch_aurora_profile(50123, "bob", gateway=45, request_flags="x")
+        self.assertEqual(api.urls, [url])
+
+    def test_nickname_is_url_encoded(self):
+        api = FakeApi({})
+        with api.patch(), self.assertRaises(client.PlayerNotFoundError):
+            client.fetch_aurora_profile(50123, "한글 닉/네임?#")
         self.assertEqual(
-            api.urls,
-            [f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0", url],
+            api.urls[0],
+            f"{BASE}/web-api/v2/aurora-profile-by-toon/"
+            "%ED%95%9C%EA%B8%80%20%EB%8B%89%2F%EB%84%A4%EC%9E%84%3F%23/30"
+            "?request_flags=scr_profile",
         )
 
-    def test_player_not_found_on_404(self):
+    def test_404_is_player_not_found(self):
         with FakeApi({}).patch():
             with self.assertRaises(client.PlayerNotFoundError) as ctx:
-                client.fetch_player_matches(50123, "ghost")
+                client.fetch_aurora_profile(50123, "ghost")
         self.assertIn("ghost", str(ctx.exception))
+
+    def test_no_legacy_fallback_on_http_error(self):
+        api = FakeApi({})
+        with api.patch(), self.assertRaises(client.PlayerNotFoundError):
+            client.fetch_aurora_profile(50123, "ghost")
+        self.assertEqual(len(api.urls), 1)
 
     def test_server_error_is_request_error_not_not_found(self):
         err = urllib.error.HTTPError("u", 500, "boom", {}, None)
-        api = FakeApi(
-            {
-                f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0": err,
-                f"{BASE}/v1/matchmaker-gameinfo-by-toon/bob/30/1/0": err,
-            }
-        )
-        with api.patch(), self.assertRaises(client.ApiRequestError) as ctx:
-            client.fetch_player_matches(50123, "bob")
+        with FakeApi({PROFILE_URL: err}).patch(), self.assertRaises(client.ApiRequestError) as ctx:
+            client.fetch_aurora_profile(50123, "oooweiwei")
         self.assertNotIsInstance(ctx.exception, client.PlayerNotFoundError)
         self.assertEqual(ctx.exception.status, 500)
 
-    def test_timeout_does_not_fall_back(self):
-        api = FakeApi(
-            {f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0": socket.timeout("t")}
-        )
-        with api.patch(), self.assertRaises(client.ApiRequestError):
-            client.fetch_player_matches(50123, "bob")
-        self.assertEqual(len(api.urls), 1)
+    def test_timeout_is_request_error(self):
+        with FakeApi({PROFILE_URL: socket.timeout("t")}).patch():
+            with self.assertRaises(client.ApiRequestError):
+                client.fetch_aurora_profile(50123, "oooweiwei")
 
-    def test_invalid_json_is_response_error(self):
-        api = FakeApi({f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0": b"nope"})
-        with api.patch(), self.assertRaises(client.ApiResponseError):
-            client.fetch_player_matches(50123, "bob")
-
-    def test_non_utf8_is_response_error(self):
-        api = FakeApi({f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0": b"\xff\xfe"})
-        with api.patch(), self.assertRaises(client.ApiResponseError):
-            client.fetch_player_matches(50123, "bob")
-
-    def test_fetch_match_info_and_fallback(self):
-        url = f"{BASE}/v1/matchmaker-gameinfo-playerinfo/111"
-        api = FakeApi({url: j(INFO_WITH_REPLAY)})
-        with api.patch():
-            data = client.fetch_match_info(50123, 111)
-        self.assertEqual(data, INFO_WITH_REPLAY)
-        self.assertEqual(
-            api.urls, [f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/111", url]
-        )
+    def test_invalid_json_and_non_utf8_are_response_errors(self):
+        for body in (b"nope", b"\xff\xfe"):
+            with FakeApi({PROFILE_URL: body}).patch():
+                with self.assertRaises(client.ApiResponseError):
+                    client.fetch_aurora_profile(50123, "oooweiwei")
 
     def test_gateway_errors_are_api_errors(self):
         self.assertTrue(issubclass(client.GatewayRequestError, client.ApiRequestError))
         self.assertTrue(issubclass(client.GatewayResponseError, client.ApiResponseError))
 
 
-class SummarizeMatchTests(unittest.TestCase):
-    def test_with_replay(self):
-        line = client.summarize_match("111", INFO_WITH_REPLAY)
-        self.assertIn("매치 111", line)
-        self.assertIn("맵=Fighting Spirit", line)
-        self.assertIn("시각=2026-01-02T03:04:05Z", line)
-        self.assertIn("결과=win", line)
-        self.assertIn(REP_URL, line)
+class ParseProfileReplaysTests(unittest.TestCase):
+    def setUp(self):
+        self.entries = client.parse_profile_replays(PROFILE, "oooweiwei")
 
-    def test_missing_replay_uses_list_item_fields(self):
-        line = client.summarize_match("222", INFO_WITHOUT_REPLAY, {"result": "loss"})
-        self.assertIn("결과=loss", line)
-        self.assertIn("(리플레이 URL 없음)", line)
-
-    def test_bare_minimum(self):
+    def test_sorted_newest_first(self):
         self.assertEqual(
-            client.summarize_match("1", {}), "매치 1 | (리플레이 URL 없음)"
+            [e["match_id"] for e in self.entries], [GUID_NEW, GUID_MID, GUID_OLD]
         )
+
+    def test_control_chars_stripped_from_map(self):
+        self.assertEqual(self.entries[0]["map"], "Backrooms 1.1")
+        self.assertEqual(self.entries[2]["map"], "Fighting Spirit")
+
+    def test_fields_and_join_by_match_guid(self):
+        new = self.entries[0]
+        self.assertEqual(new["url"], URL_NEW)
+        self.assertEqual(new["md5"], "a" * 32)
+        self.assertEqual(new["create_time"], 1780000000)
+        self.assertEqual(new["result"], "win")
+        self.assertEqual(
+            [(p["toon"], p["race"], p["result"]) for p in new["players"]],
+            [("oooweiwei", "zerg", "win"), ("PlutoV2.0", "zerg", "loss")],
+        )
+
+    def test_unused_lobby_slots_are_excluded(self):
+        unused = {"toon": "", "result": "undecided", "attributes": {"type": "none"}}
+        profile = {
+            "replays": [{"link": "G", "url": URL_NEW, "create_time": 1}],
+            "game_results": [
+                {
+                    "match_guid": "G",
+                    "players": [
+                        {"toon": "me", "result": "win", "attributes": {"race": "zerg"}},
+                        dict(unused),
+                        {"toon": "\x07", "result": "undecided", "attributes": {}},
+                        {"toon": "foe", "result": "loss", "attributes": {"race": "terran"}},
+                        dict(unused),
+                        dict(unused),
+                        dict(unused),
+                        {"result": "undecided", "attributes": {"type": "none"}},
+                    ],
+                }
+            ],
+        }
+        (entry,) = client.parse_profile_replays(profile, "me")
+        self.assertEqual([p["toon"] for p in entry["players"]], ["me", "foe"])
+        self.assertEqual(entry["result"], "win")
+        self.assertEqual(
+            client.summarize_replay(entry),
+            f"매치 G | 플레이어=me(Z) vs foe(T) | 결과=win | 리플레이: {URL_NEW}",
+        )
+
+    def test_toon_match_is_case_insensitive(self):
+        self.assertEqual(self.entries[1]["result"], "loss")
+
+    def test_replay_without_game_result_falls_back_to_attributes(self):
+        old = self.entries[2]
+        self.assertIsNone(old["result"])
+        self.assertEqual(
+            [(p["toon"], p["race"]) for p in old["players"]],
+            [("oooweiwei", "Terran"), ("Rival", "Protoss")],
+        )
+
+    def test_result_none_without_toon_or_for_other_toon(self):
+        self.assertIsNone(client.parse_profile_replays(PROFILE)[0]["result"])
+        self.assertIsNone(client.parse_profile_replays(PROFILE, "nobody")[0]["result"])
+
+    def test_missing_url_falls_back_to_scan_then_none(self):
+        profile = {
+            "replays": [
+                {"link": "A", "create_time": 2, "download": {"x": URL_NEW}},
+                {"link": "B", "create_time": 1},
+            ]
+        }
+        a, b = client.parse_profile_replays(profile)
+        self.assertEqual(a["url"], URL_NEW)
+        self.assertIsNone(b["url"])
+
+    def test_tolerates_missing_or_malformed_sections(self):
+        self.assertEqual(client.parse_profile_replays({}), [])
+        self.assertEqual(client.parse_profile_replays({"replays": "x"}), [])
+        entries = client.parse_profile_replays(
+            {"replays": [{"link": "A"}, "junk", {"link": "B", "create_time": "bad"}]}
+        )
+        self.assertEqual([e["match_id"] for e in entries], ["A", "B"])
+        self.assertEqual(entries[0]["map"], "")
+
+    def test_non_dict_profile_raises(self):
+        with self.assertRaises(client.ApiResponseError):
+            client.parse_profile_replays([])
+
+    def test_clean_text(self):
+        self.assertEqual(client.clean_text("\x07Backrooms \x051.1"), "Backrooms 1.1")
+
+
+class SummarizeReplayTests(unittest.TestCase):
+    def test_full_line(self):
+        entry = client.parse_profile_replays(PROFILE, "oooweiwei")[0]
+        self.assertEqual(
+            client.summarize_replay(entry),
+            f"매치 {GUID_NEW} | 맵=Backrooms 1.1 | 플레이어=oooweiwei(Z) vs PlutoV2.0(Z)"
+            f" | 결과=win | 리플레이: {URL_NEW}",
+        )
+
+    def test_missing_url_and_result(self):
+        entry = {
+            "match_id": "X", "url": None, "map": "", "players": [], "result": None,
+        }
+        self.assertEqual(client.summarize_replay(entry), "매치 X | (리플레이 URL 없음)")
 
 
 class MatchesCliTests(unittest.TestCase):
-    LIST_URL = f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/30/1/0"
+    ARGS = ["matches", "--toon", "oooweiwei", "--port", "50123"]
 
     def run_cli(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -240,74 +339,59 @@ class MatchesCliTests(unittest.TestCase):
             code = cli.main(argv)
         return code, out.getvalue(), err.getvalue()
 
-    def routes(self, **extra):
-        routes = {
-            self.LIST_URL: j(MATCH_LIST),
-            f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/111": j(INFO_WITH_REPLAY),
-            f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/222": j(INFO_WITHOUT_REPLAY),
-            f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/333": j({}),
-        }
-        routes.update(extra)
-        return routes
-
-    def test_default_summary_lines(self):
-        api = FakeApi(self.routes())
+    def test_default_summary_lines_newest_first_single_request(self):
+        api = FakeApi({PROFILE_URL: j(PROFILE)})
         with api.patch():
-            code, out, err = self.run_cli(["matches", "--toon", "bob", "--port", "50123"])
+            code, out, err = self.run_cli(self.ARGS)
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
-        self.assertIn(f"매치 111 | 맵=Fighting Spirit | 시각=2026-01-02T03:04:05Z | 결과=win | 리플레이: {REP_URL}", out)
-        self.assertIn("매치 222 | 맵=Circuit Breaker | (리플레이 URL 없음)", out)
-        self.assertIn("매치 333 | (리플레이 URL 없음)", out)
+        self.assertEqual(api.urls, [PROFILE_URL])
+        lines = out.splitlines()
+        self.assertIn("최근 매치 3건", lines[0])
+        self.assertEqual(
+            lines[1],
+            f"매치 {GUID_NEW} | 맵=Backrooms 1.1 | 플레이어=oooweiwei(Z) vs PlutoV2.0(Z)"
+            f" | 결과=win | 리플레이: {URL_NEW}",
+        )
+        self.assertIn(f"매치 {GUID_MID} | 맵=Circuit Breaker", lines[2])
+        self.assertIn("결과=loss", lines[2])
+        self.assertIn(f"매치 {GUID_OLD} | 맵=Fighting Spirit", lines[3])
+        self.assertNotIn("결과=", lines[3])
+        self.assertNotIn("\x07", out)
 
     def test_limit(self):
-        api = FakeApi(self.routes())
-        with api.patch():
-            code, out, _ = self.run_cli(
-                ["matches", "--toon", "bob", "--port", "50123", "--limit", "1"]
-            )
+        with FakeApi({PROFILE_URL: j(PROFILE)}).patch():
+            code, out, _ = self.run_cli(self.ARGS + ["--limit", "2"])
         self.assertEqual(code, 0)
-        self.assertIn("매치 111", out)
-        self.assertNotIn("매치 222", out)
-        info_urls = [u for u in api.urls if "playerinfo" in u]
-        self.assertEqual(info_urls, [f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/111"])
+        self.assertIn(GUID_NEW, out)
+        self.assertIn(GUID_MID, out)
+        self.assertNotIn(GUID_OLD, out)
 
-    def test_gateway_option_default_and_override(self):
-        url = f"{BASE}/web-api/v1/matchmaker-gameinfo-by-toon/bob/45/1/0"
-        api = FakeApi({url: j({"matches": []})})
+    def test_invalid_limit_exits_1(self):
+        code, _, err = self.run_cli(self.ARGS + ["--limit", "0"])
+        self.assertEqual(code, 1)
+        self.assertIn("--limit", err)
+
+    def test_gateway_option(self):
+        url = f"{BASE}/web-api/v2/aurora-profile-by-toon/oooweiwei/45?request_flags=scr_profile"
+        api = FakeApi({url: j({"replays": []})})
         with api.patch():
-            code, out, _ = self.run_cli(
-                ["matches", "--toon", "bob", "--port", "50123", "--gateway", "45"]
-            )
+            code, out, _ = self.run_cli(self.ARGS + ["--gateway", "45"])
         self.assertEqual(code, 0)
         self.assertEqual(api.urls, [url])
-        self.assertIn("최근 매치가 없습니다", out)
+        self.assertIn("최근 리플레이가 없습니다", out)
 
-    def test_raw_prints_list_and_first_info_only(self):
-        api = FakeApi(self.routes())
-        with api.patch():
-            code, out, _ = self.run_cli(["matches", "--toon", "bob", "--port", "50123", "--raw"])
+    def test_raw_prints_full_profile_json(self):
+        with FakeApi({PROFILE_URL: j(PROFILE)}).patch():
+            code, out, _ = self.run_cli(self.ARGS + ["--raw"])
         self.assertEqual(code, 0)
-        self.assertIn("# matchmaker-gameinfo-by-toon", out)
-        self.assertIn("# matchmaker-gameinfo-playerinfo (111)", out)
-        self.assertIn('"match_id": 333', out)
-        self.assertIn(REP_URL, out)
-        self.assertNotIn("매치 111 |", out)
-        info_urls = [u for u in api.urls if "playerinfo" in u]
-        self.assertEqual(len(info_urls), 1)
-
-    def test_raw_with_no_matches_prints_only_list(self):
-        api = FakeApi({self.LIST_URL: j({"matches": []})})
-        with api.patch():
-            code, out, _ = self.run_cli(["matches", "--toon", "bob", "--port", "50123", "--raw"])
-        self.assertEqual(code, 0)
-        self.assertIn("# matchmaker-gameinfo-by-toon", out)
-        self.assertNotIn("playerinfo", out)
+        self.assertEqual(json.loads(out), PROFILE)
+        self.assertNotIn("매치 ", out)
 
     def test_autodetects_port(self):
-        api = FakeApi(self.routes())
+        api = FakeApi({PROFILE_URL: j(PROFILE)})
         with api.patch(), mock.patch.object(client, "detect_port", return_value=(50123, [])) as dp:
-            code, _, _ = self.run_cli(["matches", "--toon", "bob"])
+            code, _, _ = self.run_cli(["matches", "--toon", "oooweiwei"])
         self.assertEqual(code, 0)
         dp.assert_called_once()
 
@@ -319,41 +403,32 @@ class MatchesCliTests(unittest.TestCase):
         self.assertIn("ghost", err)
         self.assertEqual(out, "")
 
+    def test_raw_404_exits_1(self):
+        with FakeApi({}).patch():
+            code, out, err = self.run_cli(["matches", "--toon", "ghost", "--port", "50123", "--raw"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("ghost", err)
+
     def test_request_failure_exits_1(self):
-        api = FakeApi({self.LIST_URL: socket.timeout("t")})
-        with api.patch():
-            code, out, err = self.run_cli(["matches", "--toon", "bob", "--port", "50123"])
+        with FakeApi({PROFILE_URL: socket.timeout("t")}).patch():
+            code, out, err = self.run_cli(self.ARGS)
         self.assertEqual(code, 1)
         self.assertIn("오류", err)
         self.assertEqual(out, "")
 
     def test_bad_response_exits_1(self):
-        with FakeApi({self.LIST_URL: b"<html>"}).patch():
-            code, _, err = self.run_cli(["matches", "--toon", "bob", "--port", "50123"])
-        self.assertEqual(code, 1)
-        self.assertIn("해석", err)
+        for body in (b"<html>", b"[]"):
+            with FakeApi({PROFILE_URL: j([]) if body == b"[]" else body}).patch():
+                code, _, err = self.run_cli(self.ARGS)
+            self.assertEqual(code, 1)
+            self.assertIn("해석", err)
 
     def test_no_process_exits_1(self):
         with mock.patch.object(client, "detect_port", side_effect=client.ProcessNotFoundError("x")):
             code, _, err = self.run_cli(["matches", "--toon", "bob"])
         self.assertEqual(code, 1)
         self.assertIn("StarCraft.exe", err)
-
-    def test_invalid_limit_exits_1(self):
-        code, _, err = self.run_cli(["matches", "--toon", "bob", "--port", "1", "--limit", "0"])
-        self.assertEqual(code, 1)
-        self.assertIn("--limit", err)
-
-    def test_detail_failure_reported_and_exit_1(self):
-        bad = f"{BASE}/web-api/v1/matchmaker-gameinfo-playerinfo/222"
-        api = FakeApi(self.routes(**{bad: socket.timeout("t")}))
-        with api.patch():
-            code, out, err = self.run_cli(["matches", "--toon", "bob", "--port", "50123"])
-        self.assertEqual(code, 1)
-        self.assertIn("매치 111", out)
-        self.assertIn("매치 222 | 상세 조회 실패", out)
-        self.assertIn("매치 333", out)
-        self.assertIn("오류", err)
 
     def test_toon_required(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
