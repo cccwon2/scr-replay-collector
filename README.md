@@ -30,26 +30,27 @@ python -m scr_collector check --port 50123   # 포트 직접 지정
 
 ## Step 2: 한 플레이어의 최근 래더 매치와 리플레이 URL
 
-`--toon`에 닉네임을 지정하면 최근 1v1 래더 매치(기본 5건)를 조회하고 매치별 리플레이 다운로드 URL을 추출합니다.
-(`.rep` 파일 다운로드/저장은 하지 않습니다.)
+`--toon`에 닉네임을 지정하면 `/web-api/v2/aurora-profile-by-toon/{toon}/{gateway}?request_flags=scr_profile`
+한 번의 요청으로 `replays`(GCS `.replay` 직접 URL)와 `game_results`(결과/플레이어)를 가져와
+`match_guid`로 합친 뒤 최신순으로 출력합니다. 시즌 ID나 매치별 추가 요청은 필요 없습니다.
+(`.replay` 파일 다운로드/저장은 하지 않습니다.)
 
 ```
 python -m scr_collector matches --toon <닉네임>                       # 기본: gateway 30(Korea), 최근 5건
 python -m scr_collector matches --toon <닉네임> --gateway 30 --limit 10 --port 50123
-python -m scr_collector matches --toon <닉네임> --raw                 # 원본 JSON 출력 (실제 스키마 확인용)
+python -m scr_collector matches --toon <닉네임> --raw                 # aurora-profile 원본 JSON 출력
 ```
 
 출력 예:
 
 ```
-최근 매치 2건 (toon=Player, gateway=30)
-매치 111 | 맵=Fighting Spirit | 시각=2026-01-02T03:04:05Z | 결과=win | 리플레이: https://example.com/replays/abc123.rep
-매치 222 | 맵=Circuit Breaker | (리플레이 URL 없음)
+최근 매치 2건 (toon=oooweiwei, gateway=30)
+매치 MM-44DC52CE-EE40-11F1-8309-FA167BDDA520 | 맵=Backrooms 1.1 | 플레이어=oooweiwei(Z) vs PlutoV2.0(Z) | 결과=win | 리플레이: https://storage.googleapis.com/starcraft-user-uploads-prod/S1-replays/2026/05/abc.replay
+매치 MM-11111111-EE40-11F1-8309-FA167BDDA520 | 맵=Circuit Breaker | 플레이어=Other(P) vs OOOWEIWEI(T) | 결과=loss | 리플레이: https://storage.googleapis.com/starcraft-user-uploads-prod/S1-replays/2026/05/mid.replay
 ```
 
-- 플레이어를 찾지 못하거나 요청에 실패하면 한국어 오류를 stderr로 출력하고 종료 코드 1로 끝납니다.
-- 실제 응답 스키마는 아직 검증되지 않아 파서는 관대하게 동작합니다. 필드가 비어 보이면 `--raw`로 원본을 확인하세요
-  (매치 목록 응답과 첫 매치의 상세 응답을 출력).
+- 맵 이름의 StarCraft 색상 제어 문자(`\x07` 등)는 제거됩니다. 결과는 `game_results`에 없으면 생략됩니다.
+- 플레이어를 찾지 못하거나(HTTP 404) 요청에 실패하면 한국어 오류를 stderr로 출력하고 종료 코드 1로 끝납니다.
 
 ## 테스트
 
