@@ -97,13 +97,23 @@ def _cmd_download(args: argparse.Namespace) -> int:
     if args.limit < 1:
         print("오류: --limit은 1 이상이어야 합니다.", file=sys.stderr)
         return 1
+    if not args.min_duration >= 0:
+        print("오류: --min-duration은 0 이상이어야 합니다.", file=sys.stderr)
+        return 1
     try:
         port = args.port
         if port is None:
             port, _ = client.detect_port(timeout=client.PROBE_TIMEOUT)
         with Storage(args.db) as storage:
             result = watcher.collect_for_target(
-                port, storage, args.toon, args.gateway, args.limit, args.out, args.timeout
+                port,
+                storage,
+                args.toon,
+                args.gateway,
+                args.limit,
+                args.out,
+                args.timeout,
+                args.min_duration,
             )
     except client.ScrClientError as exc:
         print(f"오류: {watcher.describe_client_error(exc)}", file=sys.stderr)
@@ -114,10 +124,13 @@ def _cmd_download(args: argparse.Namespace) -> int:
 
     if result.no_url:
         print(f"리플레이 URL 없음 {result.no_url}건은 건너뛰었습니다.")
-    print(
+    summary = (
         f"완료: 다운로드 {result.downloaded}건, 중복 건너뜀 {result.duplicates}건, "
         f"실패 {result.failed}건"
     )
+    if result.skipped_short:
+        summary += f", 짧은 경기 건너뜀 {result.skipped_short}건"
+    print(summary)
     return 1 if result.failed else 0
 
 
@@ -127,6 +140,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         return 1
     if args.delay < 0:
         print("오류: --delay는 0 이상이어야 합니다.", file=sys.stderr)
+        return 1
+    if not args.min_duration >= 0:
+        print("오류: --min-duration은 0 이상이어야 합니다.", file=sys.stderr)
         return 1
     try:
         targets = config.load_targets(args.config)
@@ -147,6 +163,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 args.interval,
                 port=args.port,
                 once=args.once,
+                min_duration=args.min_duration,
             )
     except sqlite3.Error as exc:
         print(f"오류: 상태 DB({args.db})를 열지 못했습니다. {exc}", file=sys.stderr)
@@ -190,6 +207,12 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument(
         "--timeout", type=float, default=downloader.DEFAULT_TIMEOUT, help="요청 타임아웃(초, 기본 30)"
     )
+    download.add_argument(
+        "--min-duration",
+        type=float,
+        default=0.0,
+        help="이 길이(초)보다 짧은 경기는 저장하지 않음 (기본 0=사용 안 함, 예: 180=3분)",
+    )
     download.set_defaults(func=_cmd_download)
 
     watch = sub.add_parser(
@@ -208,6 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--port", type=int, help="포트를 직접 지정 (자동 감지 생략)")
     watch.add_argument(
         "--timeout", type=float, default=downloader.DEFAULT_TIMEOUT, help="요청 타임아웃(초, 기본 30)"
+    )
+    watch.add_argument(
+        "--min-duration",
+        type=float,
+        default=0.0,
+        help="이 길이(초)보다 짧은 경기는 저장하지 않음 (기본 0=사용 안 함, 예: 180=3분)",
     )
     watch.set_defaults(func=_cmd_watch)
     return parser
