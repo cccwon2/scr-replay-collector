@@ -1,0 +1,6 @@
+{
+  "targets": [
+    {"toon": "PlutoV2.0", "gateway": 30, "limit": 10},
+    {"toon": "PurpleWaAIIDE26"}
+  ]
+}
