@@ -11,7 +11,7 @@ from typing import Any
 
 PROCESS_NAME = "StarCraft.exe"
 HOST = "127.0.0.1"
-GATEWAY_PATHS = ("/v1/gateway", "/web-api/v1/gateway")
+GATEWAY_PATHS = ("/web-api/v1/gateway", "/v1/gateway")
 PROBE_TIMEOUT = 2.0
 
 
@@ -38,7 +38,12 @@ class GatewayResponseError(ScrClientError):
 def _run(cmd: list[str], timeout: float = 15.0) -> str:
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=False
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ScrClientError(f"명령 실행 실패: {cmd[0]} ({exc})") from exc
@@ -106,11 +111,12 @@ def fetch_gateway(
     port: int, timeout: float = PROBE_TIMEOUT, host: str = HOST
 ) -> Any:
     """GET the gateway endpoint on `port` and return the parsed JSON."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_error: ScrClientError | None = None
     for path in GATEWAY_PATHS:
         url = f"http://{host}:{port}{path}"
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            with opener.open(url, timeout=timeout) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as exc:
             last_error = GatewayRequestError(f"HTTP {exc.code} ({url})")
@@ -123,30 +129,54 @@ def fetch_gateway(
     raise last_error
 
 
+def _sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+    gid = str(entry.get("gateway_id", ""))
+    if gid.isdigit():
+        return (0, int(gid), gid)
+    return (1, 0, gid)
+
+
 def _gateway_entries(data: Any) -> list[dict[str, Any]]:
+    """Normalize a gateway response into a list of entries sorted by gateway ID.
+
+    The live API returns a dict of dicts keyed by gateway ID; the ID is injected
+    as `gateway_id` when missing. A list of dicts (or a dict wrapping one) is
+    also accepted.
+    """
     if isinstance(data, dict):
         for key in ("gateways", "gateway", "data"):
-            if isinstance(data.get(key), list):
-                data = data[key]
-                break
-        else:
-            return [data]
-    return [e for e in data if isinstance(e, dict)]
+            if isinstance(data.get(key), (list, dict)):
+                return _gateway_entries(data[key])
+        if data and all(isinstance(v, dict) for v in data.values()):
+            entries = []
+            for key, value in data.items():
+                entry = dict(value)
+                entry.setdefault("gateway_id", key)
+                entries.append(entry)
+            return sorted(entries, key=_sort_key)
+        return [data]
+    return sorted((e for e in data if isinstance(e, dict)), key=_sort_key)
 
 
 def summarize_gateway(data: Any) -> str:
-    """Build a human-readable summary of a gateway response."""
+    """Build a human-readable summary, e.g. `- Korea (id=30, region=kr): online_users=16596`."""
     entries = _gateway_entries(data)
     lines = [f"게이트웨이 수: {len(entries)}"]
     for entry in entries:
         name = entry.get("name") or entry.get("gateway_name") or entry.get("gateway_id")
-        details = []
-        for key, value in entry.items():
-            if key in ("name", "gateway_name"):
-                continue
-            if isinstance(value, (str, int, float, bool)):
-                details.append(f"{key}={value}")
-        lines.append(f"- {name}: " + ", ".join(details) if details else f"- {name}")
+        ident = [
+            f"{label}={entry[key]}"
+            for label, key in (("id", "gateway_id"), ("region", "region"))
+            if key in entry
+        ]
+        header = f"- {name}" + (f" ({', '.join(ident)})" if ident else "")
+        skip = {"name", "gateway_name", "gateway_id", "region", "is_official"}
+        details = [
+            f"{k}={v}"
+            for k, v in entry.items()
+            if k not in skip and isinstance(v, (str, int, float, bool))
+        ]
+        lines.append(header + (": " + ", ".join(details) if details else ""))
     return "\n".join(lines)
 
 

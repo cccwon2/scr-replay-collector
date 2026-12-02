@@ -5,6 +5,7 @@ import socket
 import sys
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -29,8 +30,15 @@ Active Connections
   TCP    [::1]:50200            [::]:0                 LISTENING       1234
 """
 GATEWAY_JSON = (
-    b'[{"gateway_id": 10, "name": "U.S. West", "users_online": 1500},'
-    b' {"gateway_id": 20, "name": "Korea", "users_online": 3000}]'
+    b'{"45": {"is_official": true, "name": "Asia", "online_users": 507, "region": "asia"},'
+    b' "30": {"is_official": true, "name": "Korea", "online_users": 16596, "region": "kr"},'
+    b' "10": {"is_official": true, "name": "U.S. West", "online_users": 501, "region": "usw"},'
+    b' "11": {"is_official": true, "name": "U.S. East", "online_users": 62, "region": "use"},'
+    b' "20": {"is_official": true, "name": "Europe", "online_users": 167, "region": "eu"}}'
+)
+GATEWAY_LIST_JSON = (
+    b'[{"gateway_id": 20, "name": "Korea", "users_online": 3000},'
+    b' {"gateway_id": 10, "name": "U.S. West", "users_online": 1500}]'
 )
 
 
@@ -61,7 +69,8 @@ class ParsingTests(unittest.TestCase):
 
     def test_parse_gateway_ok(self):
         data = client.parse_gateway_response(GATEWAY_JSON)
-        self.assertEqual(len(data), 2)
+        self.assertEqual(len(data), 5)
+        self.assertEqual(data["30"]["name"], "Korea")
 
     def test_parse_gateway_invalid_json(self):
         with self.assertRaises(client.GatewayResponseError):
@@ -71,11 +80,29 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(client.GatewayResponseError):
             client.parse_gateway_response(b"123")
 
-    def test_summarize(self):
+    def test_gateway_entries_inject_id_and_sort_numerically(self):
+        entries = client._gateway_entries(client.parse_gateway_response(GATEWAY_JSON))
+        self.assertEqual([e["gateway_id"] for e in entries], ["10", "11", "20", "30", "45"])
+        self.assertEqual(entries[3]["name"], "Korea")
+
+    def test_gateway_entries_keep_existing_id(self):
+        entries = client._gateway_entries({"1": {"gateway_id": 99, "name": "X"}})
+        self.assertEqual(entries[0]["gateway_id"], 99)
+
+    def test_summarize_dict_of_dicts(self):
         summary = client.summarize_gateway(client.parse_gateway_response(GATEWAY_JSON))
-        self.assertIn("게이트웨이 수: 2", summary)
-        self.assertIn("Korea", summary)
-        self.assertIn("users_online=3000", summary)
+        lines = summary.splitlines()
+        self.assertEqual(lines[0], "게이트웨이 수: 5")
+        self.assertEqual(lines[1], "- U.S. West (id=10, region=usw): online_users=501")
+        self.assertEqual(lines[4], "- Korea (id=30, region=kr): online_users=16596")
+        self.assertEqual(lines[5], "- Asia (id=45, region=asia): online_users=507")
+
+    def test_summarize_list_fallback(self):
+        summary = client.summarize_gateway(client.parse_gateway_response(GATEWAY_LIST_JSON))
+        lines = summary.splitlines()
+        self.assertEqual(lines[0], "게이트웨이 수: 2")
+        self.assertEqual(lines[1], "- U.S. West (id=10): users_online=1500")
+        self.assertEqual(lines[2], "- Korea (id=20): users_online=3000")
 
 
 class FindPortsTests(unittest.TestCase):
@@ -88,6 +115,13 @@ class FindPortsTests(unittest.TestCase):
             with self.assertRaises(client.ProcessNotFoundError):
                 client.find_candidate_ports()
 
+    def test_run_uses_errors_replace(self):
+        completed = mock.Mock(stdout="out")
+        with mock.patch("subprocess.run", return_value=completed) as m:
+            self.assertEqual(client._run(["tasklist"]), "out")
+        self.assertEqual(m.call_args[1]["errors"], "replace")
+        self.assertTrue(m.call_args[1]["text"])
+
     def test_run_wraps_os_error(self):
         with mock.patch("subprocess.run", side_effect=FileNotFoundError("tasklist")):
             with self.assertRaises(client.ScrClientError):
@@ -95,36 +129,70 @@ class FindPortsTests(unittest.TestCase):
 
 
 class FetchGatewayTests(unittest.TestCase):
-    def test_fetch_ok(self):
-        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(GATEWAY_JSON)) as m:
+    def patch_opener(self, **kwargs):
+        opener = mock.Mock()
+        opener.open = mock.Mock(**kwargs)
+        return opener, mock.patch("urllib.request.build_opener", return_value=opener)
+
+    def test_fetch_ok_uses_confirmed_path_first(self):
+        opener, patcher = self.patch_opener(return_value=FakeResponse(GATEWAY_JSON))
+        with patcher:
             data = client.fetch_gateway(50123)
-        self.assertEqual(len(data), 2)
-        self.assertEqual(m.call_args[0][0], "http://127.0.0.1:50123/v1/gateway")
-        self.assertEqual(m.call_args[1]["timeout"], client.PROBE_TIMEOUT)
+        self.assertEqual(len(data), 5)
+        self.assertEqual(
+            opener.open.call_args[0][0], "http://127.0.0.1:50123/web-api/v1/gateway"
+        )
+        self.assertEqual(opener.open.call_args[1]["timeout"], client.PROBE_TIMEOUT)
+
+    def test_proxy_is_bypassed(self):
+        opener, patcher = self.patch_opener(return_value=FakeResponse(GATEWAY_JSON))
+        with patcher as build_opener:
+            client.fetch_gateway(50123)
+        (handler,) = build_opener.call_args[0]
+        self.assertIsInstance(handler, urllib.request.ProxyHandler)
+        self.assertEqual(handler.proxies, {})
+
+    def test_urlopen_is_not_used(self):
+        opener, patcher = self.patch_opener(return_value=FakeResponse(GATEWAY_JSON))
+        with patcher, mock.patch("urllib.request.urlopen") as urlopen:
+            client.fetch_gateway(50123)
+        urlopen.assert_not_called()
 
     def test_timeout(self):
-        with mock.patch("urllib.request.urlopen", side_effect=socket.timeout("timed out")):
+        _, patcher = self.patch_opener(side_effect=socket.timeout("timed out"))
+        with patcher:
             with self.assertRaises(client.GatewayRequestError):
                 client.fetch_gateway(50123)
 
     def test_connection_refused(self):
-        err = urllib.error.URLError(ConnectionRefusedError())
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        _, patcher = self.patch_opener(
+            side_effect=urllib.error.URLError(ConnectionRefusedError())
+        )
+        with patcher:
             with self.assertRaises(client.GatewayRequestError):
                 client.fetch_gateway(50123)
 
     def test_invalid_json(self):
-        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(b"nope")):
+        _, patcher = self.patch_opener(return_value=FakeResponse(b"nope"))
+        with patcher:
             with self.assertRaises(client.GatewayResponseError):
                 client.fetch_gateway(50123)
 
-    def test_http_404_falls_back_to_web_api_path(self):
+    def test_http_404_falls_back_to_legacy_path(self):
         not_found = urllib.error.HTTPError("u", 404, "nf", {}, None)
-        with mock.patch(
-            "urllib.request.urlopen", side_effect=[not_found, FakeResponse(GATEWAY_JSON)]
-        ) as m:
+        opener, patcher = self.patch_opener(
+            side_effect=[not_found, FakeResponse(GATEWAY_JSON)]
+        )
+        with patcher:
             client.fetch_gateway(50123)
-        self.assertTrue(m.call_args[0][0].endswith("/web-api/v1/gateway"))
+        urls = [c[0][0] for c in opener.open.call_args_list]
+        self.assertEqual(
+            urls,
+            [
+                "http://127.0.0.1:50123/web-api/v1/gateway",
+                "http://127.0.0.1:50123/v1/gateway",
+            ],
+        )
 
 
 class DetectPortTests(unittest.TestCase):
