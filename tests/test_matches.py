@@ -243,6 +243,34 @@ class ParseProfileReplaysTests(unittest.TestCase):
             [("oooweiwei", "zerg", "win"), ("PlutoV2.0", "zerg", "loss")],
         )
 
+    def test_unused_lobby_slots_are_excluded(self):
+        unused = {"toon": "", "result": "undecided", "attributes": {"type": "none"}}
+        profile = {
+            "replays": [{"link": "G", "url": URL_NEW, "create_time": 1}],
+            "game_results": [
+                {
+                    "match_guid": "G",
+                    "players": [
+                        {"toon": "me", "result": "win", "attributes": {"race": "zerg"}},
+                        dict(unused),
+                        {"toon": "\x07", "result": "undecided", "attributes": {}},
+                        {"toon": "foe", "result": "loss", "attributes": {"race": "terran"}},
+                        dict(unused),
+                        dict(unused),
+                        dict(unused),
+                        {"result": "undecided", "attributes": {"type": "none"}},
+                    ],
+                }
+            ],
+        }
+        (entry,) = client.parse_profile_replays(profile, "me")
+        self.assertEqual([p["toon"] for p in entry["players"]], ["me", "foe"])
+        self.assertEqual(entry["result"], "win")
+        self.assertEqual(
+            client.summarize_replay(entry),
+            f"매치 G | 플레이어=me(Z) vs foe(T) | 결과=win | 리플레이: {URL_NEW}",
+        )
+
     def test_toon_match_is_case_insensitive(self):
         self.assertEqual(self.entries[1]["result"], "loss")
 

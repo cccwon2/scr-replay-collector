@@ -386,6 +386,7 @@ def parse_profile_replays(profile: Any, toon: str | None = None) -> list[dict[st
                 "result": p.get("result") if isinstance(p.get("result"), str) else None,
             }
             for p in _dicts(game.get("players"))
+            if clean_text(p.get("toon") or "")
         ]
         if not players:
             names = _split_csv(attrs.get("replay_player_names"))
