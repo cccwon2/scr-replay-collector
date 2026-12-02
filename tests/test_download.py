@@ -173,17 +173,30 @@ class BuildReplayFilenameTests(unittest.TestCase):
 
     def test_missing_fields_fall_back(self):
         name = downloader.build_replay_filename({"match_id": "MM-ABCDEF12-1"}, "t")
-        self.assertEqual(name, "unknown-time_t_unknown-map_ABCDEF12.rep")
+        self.assertEqual(name, "unknown_t_ABCDEF12.rep")
         name = downloader.build_replay_filename({}, "t")
-        self.assertEqual(name, "unknown-time_t_unknown-map_noid.rep")
+        self.assertEqual(name, "unknown_t_noid.rep")
+
+    def test_hash_fallback_when_match_id_missing(self):
+        entry = {"url": "https://example.com/a.replay", "create_time": 1780000000}
+        name = downloader.build_replay_filename(entry, "t")
+        self.assertRegex(name, r"^20260528_202640_t_[0-9A-F]{8}\.rep$")
+        self.assertEqual(name, downloader.build_replay_filename(dict(entry), "t"))
 
     def test_invalid_values_fall_back(self):
         entry = {"match_id": None, "map": None, "create_time": "bad"}
-        self.assertEqual(
-            downloader.build_replay_filename(entry, "t"), "unknown-time_t_unknown-map_noid.rep"
-        )
+        self.assertEqual(downloader.build_replay_filename(entry, "t"), "unknown_t_noid.rep")
         entry = {"match_id": "x", "map": "", "create_time": 10**30}
-        self.assertTrue(downloader.build_replay_filename(entry, "t").startswith("unknown-time_"))
+        self.assertTrue(downloader.build_replay_filename(entry, "t").startswith("unknown_"))
+
+    def test_sentinel_and_non_positive_create_time_is_unknown(self):
+        for value in (4294967295, 4294967296, 0, -5, None, True, 1.5e9, "1700000000"):
+            with self.subTest(value=value):
+                name = downloader.build_replay_filename(
+                    {"match_id": "MM-ABCDEF12-1", "create_time": value}, "t"
+                )
+                self.assertEqual(name, "unknown_t_ABCDEF12.rep")
+                self.assertNotIn("21060207", name)
 
     def test_illegal_characters_and_extension(self):
         entry = {"match_id": "MM-1234ABCD-X", "map": 'A<B>:"/\\|?*', "create_time": 0}
@@ -192,9 +205,145 @@ class BuildReplayFilenameTests(unittest.TestCase):
         self.assertNotRegex(name, r'[<>:"/\\|?*\x00-\x1f]')
         self.assertIn("bad_nick_name", name)
 
-    def test_milliseconds_timestamp_tolerated(self):
+    def test_milliseconds_are_not_valid_seconds(self):
         entry = {"match_id": "MM-1", "map": "m", "create_time": 1780000000000}
-        self.assertTrue(downloader.build_replay_filename(entry, "t").startswith("20260528_202640_"))
+        self.assertTrue(downloader.build_replay_filename(entry, "t").startswith("unknown_"))
+
+
+def _match(players, result=None, **extra):
+    entry = {
+        "match_id": "MM-AA0E2406-EE40-11F1-8309-FA167BDDA520",
+        "create_time": 1780000000,
+        "map": "Attitude SE 2.1",
+        "players": [
+            {"toon": t, "race": r, "result": None} for t, r in players
+        ],
+        "result": result,
+    }
+    entry.update(extra)
+    return entry
+
+
+class MatchupFilenameTests(unittest.TestCase):
+    def test_full_1v1_with_win(self):
+        entry = _match([("._.13", "protoss"), ("ryun11111", "terran")], "win")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "._.13"),
+            "20260528_202640_._.13(P)_vs_ryun11111(T)_W_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_tracked_player_first_even_when_listed_second(self):
+        entry = _match([("ryun11111", "terran"), ("PlutoV2.0", "protoss")], "loss")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "plutov2.0"),
+            "20260528_202640_PlutoV2.0(P)_vs_ryun11111(T)_L_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_missing_races(self):
+        entry = _match([("PlutoV2.0", ""), ("ryun11111", "")], "win")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "PlutoV2.0"),
+            "20260528_202640_PlutoV2.0_vs_ryun11111_W_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_partial_race(self):
+        entry = _match([("PlutoV2.0", "zerg"), ("ryun11111", "")])
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "PlutoV2.0"),
+            "20260528_202640_PlutoV2.0(Z)_vs_ryun11111_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_result_omitted_when_unknown_or_draw(self):
+        for result in (None, "", "draw", "undecided", "tie", 5):
+            with self.subTest(result=result):
+                entry = _match([("a", "zerg"), ("b", "terran")], result)
+                self.assertEqual(
+                    downloader.build_replay_filename(entry, "a"),
+                    "20260528_202640_a(Z)_vs_b(T)_Attitude SE 2.1_AA0E2406.rep",
+                )
+
+    def test_missing_opponent_falls_back_to_toon(self):
+        entry = _match([("PlutoV2.0", "protoss")], "win")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "PlutoV2.0"),
+            "20260528_202640_PlutoV2.0(P)_W_Attitude SE 2.1_AA0E2406.rep",
+        )
+        entry = _match([], "loss")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "PlutoV2.0"),
+            "20260528_202640_PlutoV2.0_L_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_tracked_not_in_players_falls_back_to_toon(self):
+        entry = _match([("x", "zerg"), ("y", "terran")], "win")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "PlutoV2.0"),
+            "20260528_202640_PlutoV2.0_W_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_more_than_two_players_falls_back_to_toon(self):
+        entry = _match([("a", "zerg"), ("b", "terran"), ("c", "protoss")], "win")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "a"),
+            "20260528_202640_a(Z)_W_Attitude SE 2.1_AA0E2406.rep",
+        )
+
+    def test_empty_map_is_omitted(self):
+        for map_name in ("", "   ", None):
+            entry = _match([("a", "zerg"), ("b", "terran")], "win", map=map_name)
+            self.assertEqual(
+                downloader.build_replay_filename(entry, "a"),
+                "20260528_202640_a(Z)_vs_b(T)_W_AA0E2406.rep",
+            )
+
+    def test_korean_names(self):
+        entry = _match([("플루토", "zerg"), ("상대방", "terran")], "win", map="투혼 1.4")
+        self.assertEqual(
+            downloader.build_replay_filename(entry, "플루토"),
+            "20260528_202640_플루토(Z)_vs_상대방(T)_W_투혼 1.4_AA0E2406.rep",
+        )
+
+    def test_windows_forbidden_characters_everywhere(self):
+        entry = _match(
+            [('a<b>:"c', "zerg"), ("d/e\\f|g?h*i", "terran")], "win", map='ma:p/"x"*?'
+        )
+        name = downloader.build_replay_filename(entry, 'a<b>:"c')
+        self.assertEqual(
+            name, "20260528_202640_a_b___c(Z)_vs_d_e_f_g_h_i(T)_W_ma_p__x____AA0E2406.rep"
+        )
+        self.assertNotRegex(name, r'[<>:"/\\|?*\x00-\x1f]')
+
+    def test_control_chars_and_color_codes_removed(self):
+        entry = _match([("\x07a\x01b", "zerg"), ("c\n d", "terran")], "win", map="m\t1")
+        name = downloader.build_replay_filename(entry, "ab")
+        self.assertNotRegex(name, r"[\x00-\x1f]")
+        self.assertIn("ab(Z)_vs_c d(T)", name)
+
+    def test_never_ends_with_dot_or_space_before_extension(self):
+        entry = _match([("a.", "zerg"), ("b ", "terran")], "win", map="m. ")
+        name = downloader.build_replay_filename(entry, "a.")
+        self.assertTrue(name.endswith("_AA0E2406.rep"))
+        self.assertFalse(name.startswith((".", " ")))
+
+    def test_very_long_names_are_limited_and_keep_guid_and_extension(self):
+        for entry, toon in (
+            (_match([("가" * 300, "zerg"), ("b" * 300, "terran")], "win", map="맵" * 300), "가" * 300),
+            (_match([("x" * 500, "zerg")], "loss", map="m" * 500), "x" * 500),
+            (_match([], None, map="m" * 500), "t" * 500),
+        ):
+            with self.subTest(toon=toon[:3]):
+                name = downloader.build_replay_filename(entry, toon)
+                self.assertLessEqual(len(name), downloader.MAX_FILENAME_LENGTH)
+                self.assertTrue(name.startswith("20260528_202640_"))
+                self.assertTrue(name.endswith("_AA0E2406.rep"))
+
+    def test_long_names_are_trimmed_to_exactly_the_limit(self):
+        entry = _match([("a" * 40, "zerg"), ("b" * 40, "terran")], "win", map="m" * 200)
+        with mock.patch.object(downloader, "MAX_FILENAME_LENGTH", 100):
+            name = downloader.build_replay_filename(entry, "a" * 40)
+        self.assertEqual(len(name), 100)
+        self.assertTrue(name.endswith("_AA0E2406.rep"))
+        self.assertIn("(Z)_vs_", name)
 
 
 class DownloadReplayTests(unittest.TestCase):
@@ -384,14 +533,14 @@ class DownloadCliTests(unittest.TestCase):
             self.assertEqual(
                 self.rep_files(tmp),
                 [
-                    "20231114_221500_oooweiwei_투혼 1.4_AAAAAAAA.rep",
+                    "20231114_221500_oooweiwei(Z)_vs_Other(T)_W_투혼 1.4_AAAAAAAA.rep",
                     "20231114_221640_oooweiwei_투혼 1.4_BBBBBBBB.rep",
                     "20231114_221820_oooweiwei_Circuit Breaker_CCCCCCCC.rep",
                 ],
             )
             folder = Path(tmp) / "replays" / "oooweiwei"
             self.assertEqual(
-                (folder / "20231114_221500_oooweiwei_투혼 1.4_AAAAAAAA.rep").read_bytes(), BODY_A
+                (folder / "20231114_221500_oooweiwei(Z)_vs_Other(T)_W_투혼 1.4_AAAAAAAA.rep").read_bytes(), BODY_A
             )
             with Storage(Path(tmp) / "data" / "state.db") as s:
                 for guid in (GUID_A, GUID_B, GUID_C):

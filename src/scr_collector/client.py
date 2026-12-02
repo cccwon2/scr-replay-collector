@@ -292,6 +292,23 @@ def fetch_match_info(port: int, match_id: str, timeout: float = API_TIMEOUT) -> 
     return _get_json(port, MATCH_INFO_PATH.format(match_id=_quote(match_id)), timeout)
 
 
+CREATE_TIME_SENTINEL = 0xFFFFFFFF
+
+
+def valid_create_time(value: Any) -> int | None:
+    """Return `value` when it is a plausible Unix `create_time`, else None.
+
+    The API reports unset timestamps as the uint32 sentinel `0xFFFFFFFF`
+    (`4294967295`, which would format as `2106-02-07`). None, non-int values,
+    bools, `<= 0` and `>= 0xFFFFFFFF` are all treated as unset.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0 or value >= CREATE_TIME_SENTINEL:
+        return None
+    return value
+
+
 def _is_http_url(value: Any) -> bool:
     return isinstance(value, str) and value.strip().lower().startswith(("http://", "https://"))
 
@@ -314,25 +331,53 @@ def resolve_replay_from_match_info(info: Any) -> tuple[str | None, str | None]:
     return (found[0], None) if found else (None, None)
 
 
-def fill_missing_replay_url(port: int, entry: dict[str, Any], timeout: float = API_TIMEOUT) -> bool:
-    """Populate `entry["url"]`/`entry["md5"]` from match info when the URL is missing.
+def resolve_create_time_from_match_info(info: Any, url: str | None = None) -> int | None:
+    """Pick a valid `create_time` from `info["replays"]`, or None when there is none.
 
-    Returns True if the entry has a URL afterwards. Makes no request when the
-    URL is already set or there is no `match_id`. Raises ScrClientError when
-    the lookup fails.
+    The replay whose `url` equals `url` wins; otherwise the first replay with a
+    valid timestamp is used. Sentinel/invalid values are skipped.
     """
-    if entry.get("url"):
+    if not isinstance(info, dict):
+        return None
+    replays = _dicts(info.get("replays"))
+    if url:
+        for replay in replays:
+            if isinstance(replay.get("url"), str) and replay["url"].strip() == url:
+                found = valid_create_time(replay.get("create_time"))
+                if found is not None:
+                    return found
+    for replay in replays:
+        found = valid_create_time(replay.get("create_time"))
+        if found is not None:
+            return found
+    return None
+
+
+def fill_missing_replay_url(port: int, entry: dict[str, Any], timeout: float = API_TIMEOUT) -> bool:
+    """Populate missing `url`/`md5`/`create_time` of `entry` from match info.
+
+    The lookup is only made when `entry["url"]` is empty or
+    `entry["create_time"]` is None, and only when there is a `match_id`.
+    Fields that are already set are never overwritten. Returns True if the
+    entry has a URL afterwards. Raises ScrClientError when the lookup fails.
+    """
+    needs_url = not entry.get("url")
+    needs_time = entry.get("create_time") is None
+    if not (needs_url or needs_time):
         return True
     match_id = entry.get("match_id")
     if not match_id:
-        return False
-    url, md5 = resolve_replay_from_match_info(fetch_match_info(port, match_id, timeout))
-    if not url:
-        return False
-    entry["url"] = url
-    if md5:
-        entry["md5"] = md5
-    return True
+        return bool(entry.get("url"))
+    info = fetch_match_info(port, match_id, timeout)
+    if needs_url:
+        url, md5 = resolve_replay_from_match_info(info)
+        if url:
+            entry["url"] = url
+            if md5 and not entry.get("md5"):
+                entry["md5"] = md5
+    if needs_time:
+        entry["create_time"] = resolve_create_time_from_match_info(info, entry.get("url"))
+    return bool(entry.get("url"))
 
 
 def _is_replay_url(value: str) -> bool:
@@ -395,11 +440,9 @@ def _dicts(value: Any) -> list[dict[str, Any]]:
     return [e for e in value if isinstance(e, dict)] if isinstance(value, list) else []
 
 
-def _create_time(entry: dict[str, Any]) -> int | float:
-    value = entry.get("create_time")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    return value
+def _create_time(entry: dict[str, Any]) -> int:
+    """Sort key: valid `create_time`, or 0 so unset timestamps sort last."""
+    return valid_create_time(entry.get("create_time")) or 0
 
 
 def parse_profile_replays(profile: Any, toon: str | None = None) -> list[dict[str, Any]]:
@@ -407,7 +450,7 @@ def parse_profile_replays(profile: Any, toon: str | None = None) -> list[dict[st
 
     Each `profile["replays"]` item is joined by `link` to
     `profile["game_results"][].match_guid`. Returned dicts have: `match_id`,
-    `url`, `md5`, `create_time`, `map`, `players` (list of
+    `url`, `md5`, `create_time` (None when missing or the `0xFFFFFFFF` sentinel), `map`, `players` (list of
     `{"toon", "race", "result"}`) and `result` (the result of `toon`, matched
     case-insensitively, or None when unknown). Players come from `game_results`
     when the match is found there, else from the replay's comma-separated
@@ -471,7 +514,7 @@ def parse_profile_replays(profile: Any, toon: str | None = None) -> list[dict[st
                 "match_id": link if isinstance(link, str) else "",
                 "url": url,
                 "md5": replay.get("md5"),
-                "create_time": replay.get("create_time"),
+                "create_time": valid_create_time(replay.get("create_time")),
                 "map": clean_text(map_name),
                 "players": players,
                 "result": result,

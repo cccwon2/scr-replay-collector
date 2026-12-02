@@ -219,6 +219,75 @@ class FetchAuroraProfileTests(unittest.TestCase):
         self.assertTrue(issubclass(client.GatewayResponseError, client.ApiResponseError))
 
 
+class ValidCreateTimeTests(unittest.TestCase):
+    def test_valid_values_pass_through(self):
+        for value in (1, 1700000000, 4294967294):
+            self.assertEqual(client.valid_create_time(value), value)
+
+    def test_invalid_values_become_none(self):
+        for value in (None, True, False, 0, -1, 4294967295, 4294967296, 10**30,
+                      1.5e9, "1700000000", [], {}):
+            with self.subTest(value=value):
+                self.assertIsNone(client.valid_create_time(value))
+
+    def test_parse_treats_sentinel_as_none_and_sorts_it_last(self):
+        profile = {
+            "replays": [
+                {"link": "S", "url": URL_NEW, "create_time": 4294967295},
+                {"link": "R1", "url": URL_MID, "create_time": 1700000000},
+                {"link": "N", "url": URL_OLD},
+                {"link": "R2", "url": URL_OLD, "create_time": 1780000000},
+                {"link": "B", "url": URL_OLD, "create_time": "bad"},
+            ]
+        }
+        entries = client.parse_profile_replays(profile)
+        self.assertEqual([e["match_id"] for e in entries], ["R2", "R1", "S", "N", "B"])
+        self.assertEqual(
+            [e["create_time"] for e in entries], [1780000000, 1700000000, None, None, None]
+        )
+
+    def test_resolve_create_time_from_match_info(self):
+        info = {
+            "replays": [
+                "junk",
+                {"url": URL_OLD, "create_time": 4294967295},
+                {"url": URL_MID, "create_time": 1700000001},
+                {"url": URL_NEW, "create_time": 1700000002},
+            ]
+        }
+        self.assertEqual(client.resolve_create_time_from_match_info(info), 1700000001)
+        self.assertEqual(client.resolve_create_time_from_match_info(info, URL_NEW), 1700000002)
+        self.assertEqual(client.resolve_create_time_from_match_info(info, URL_OLD), 1700000001)
+        for bad in ({}, {"replays": [{"create_time": 4294967295}]}, None, [], "x"):
+            self.assertIsNone(client.resolve_create_time_from_match_info(bad))
+
+    def test_fill_backfills_create_time_when_url_present(self):
+        api = FakeApi({info_url(GUID_NEW): j(info_body())})
+        entry = {"match_id": GUID_NEW, "url": URL_NEW, "md5": "0" * 32, "create_time": None}
+        with api.patch():
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+        self.assertEqual(api.urls, [info_url(GUID_NEW)])
+        self.assertEqual(entry["create_time"], 1780000000)
+        self.assertEqual((entry["url"], entry["md5"]), (URL_NEW, "0" * 32))
+
+    def test_fill_fills_url_md5_and_create_time_together(self):
+        api = FakeApi({info_url(GUID_NEW): j(info_body())})
+        entry = {"match_id": GUID_NEW, "url": None, "md5": None, "create_time": None}
+        with api.patch():
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+        self.assertEqual(
+            (entry["url"], entry["md5"], entry["create_time"]), (URL_NEW, MD5_INFO, 1780000000)
+        )
+
+    def test_fill_leaves_create_time_none_when_info_has_only_sentinel(self):
+        info = {"replays": [{"url": URL_NEW, "create_time": 4294967295}]}
+        api = FakeApi({info_url(GUID_NEW): j(info)})
+        entry = {"match_id": GUID_NEW, "url": URL_NEW, "md5": None, "create_time": None}
+        with api.patch():
+            self.assertTrue(client.fill_missing_replay_url(50123, entry))
+        self.assertIsNone(entry["create_time"])
+
+
 class ParseProfileReplaysTests(unittest.TestCase):
     def setUp(self):
         self.entries = client.parse_profile_replays(PROFILE, "oooweiwei")
@@ -412,7 +481,7 @@ class MatchInfoTests(unittest.TestCase):
     def test_fill_does_not_request_when_url_present_or_no_match_id(self):
         api = FakeApi({})
         with api.patch():
-            entry = {"match_id": GUID_NEW, "url": URL_OLD, "md5": "0" * 32}
+            entry = {"match_id": GUID_NEW, "url": URL_OLD, "md5": "0" * 32, "create_time": 1700000000}
             self.assertTrue(client.fill_missing_replay_url(50123, entry))
             self.assertFalse(client.fill_missing_replay_url(50123, {"match_id": "", "url": None}))
         self.assertEqual(api.urls, [])
