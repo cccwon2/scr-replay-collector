@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 replays/
 data/
+targets.json
