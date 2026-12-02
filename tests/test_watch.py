@@ -398,5 +398,85 @@ class CollectForTargetTests(WatchTestBase):
             watcher.collect_for_target(50123, storage, "alpha", 30, 10, self.tmp / "out", 5.0)
 
 
+class MissingUrlFallbackTests(WatchTestBase):
+    """Profile entries without `url` are resolved via fetch_match_info (new matches only)."""
+
+    TOONS = ("alpha", "beta")
+
+    def setUp(self):
+        super().setUp()
+        original = self.api.fetch_aurora_profile
+
+        def profile_without_urls(port, toon, gateway=30, request_flags="scr_profile", timeout=0):
+            profile = original(port, toon, gateway, request_flags, timeout)
+            for r in profile["replays"]:
+                r["url"] = ""
+                r["md5"] = None
+            return profile
+
+        self.info_calls = []
+
+        def fake_match_info(port, match_id, timeout=0):
+            self.info_calls.append(match_id)
+            for toon in self.TOONS:
+                for n in range(1, self.api.replays_per_toon + 1):
+                    if guid_for(toon, n) == match_id:
+                        return {"replays": [
+                            {"url": url_for(toon, n), "md5": md5_of(body_for(toon, n))}
+                        ]}
+            raise client.ApiRequestError("HTTP 404", status=404)
+
+        for p in (
+            mock.patch("scr_collector.client.fetch_aurora_profile", profile_without_urls),
+            mock.patch("scr_collector.client.fetch_match_info", fake_match_info),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_collect_resolves_missing_urls_and_skips_lookup_for_known_matches(self):
+        with Storage(self.tmp / "s.db") as storage:
+            storage.record_download(guid_for("alpha", 1))
+            result = watcher.collect_for_target(
+                50123, storage, "alpha", 30, 10, self.tmp / "out", 5.0
+            )
+            self.assertEqual((result.downloaded, result.duplicates, result.failed), (1, 1, 0))
+            self.assertEqual(self.info_calls, [guid_for("alpha", 2)])
+
+            self.info_calls.clear()
+            again = watcher.collect_for_target(
+                50123, storage, "alpha", 30, 10, self.tmp / "out", 5.0
+            )
+            self.assertEqual((again.downloaded, again.duplicates), (0, 2))
+            self.assertEqual(self.info_calls, [])
+            row = storage._conn.execute(
+                "SELECT url, md5 FROM replays WHERE match_id = ?", (guid_for("alpha", 2),)
+            ).fetchone()
+        self.assertEqual(row, (url_for("alpha", 2), md5_of(body_for("alpha", 2))))
+
+    def test_collect_lookup_failure_skips_without_failing(self):
+        with Storage(self.tmp / "s.db") as storage, mock.patch(
+            "scr_collector.client.fetch_match_info",
+            side_effect=client.ApiRequestError("HTTP 500", status=500),
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = watcher.collect_for_target(
+                    50123, storage, "alpha", 30, 10, self.tmp / "out", 5.0
+                )
+        self.assertEqual((result.downloaded, result.no_url, result.failed), (0, 2, 0))
+        self.assertIn("경고", err.getvalue())
+
+    def test_watch_once_downloads_via_playerinfo_then_rerun_makes_no_lookups(self):
+        code, out, err = self.run_watch("--once", "--port", "50123")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.info_calls), 4)
+        self.assertEqual(len(self.rep_files("alpha")) + len(self.rep_files("beta")), 4)
+
+        self.info_calls.clear()
+        code, out, err = self.run_watch("--once", "--port", "50123")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.info_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
