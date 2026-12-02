@@ -52,6 +52,28 @@ python -m scr_collector matches --toon <닉네임> --raw                 # auror
 - 맵 이름의 StarCraft 색상 제어 문자(`\x07` 등)는 제거됩니다. 결과는 `game_results`에 없으면 생략됩니다.
 - 플레이어를 찾지 못하거나(HTTP 404) 요청에 실패하면 한국어 오류를 stderr로 출력하고 종료 코드 1로 끝납니다.
 
+## Step 3: 리플레이 다운로드와 SQLite 중복 방지 (한 플레이어)
+
+`download`는 Step 2와 같은 방식으로 최근 리플레이를 조회한 뒤, 아직 받지 않은 매치만
+`.replay` 파일을 `.rep`로 저장합니다. 받은 매치(`match_id`)는 SQLite(`data/state.db`)에 기록되어
+다시 실행해도 중복 다운로드하지 않습니다. 임시 `.part` 파일로 받은 뒤 완료 시 교체하며,
+API가 준 MD5가 있으면 검증합니다. (다중 플레이어/주기 실행은 지원하지 않습니다.)
+
+```
+python -m scr_collector download --toon <닉네임>
+python -m scr_collector download --toon <닉네임> --gateway 30 --limit 10 --out ./replays --db ./data/state.db --port 50123 --timeout 30
+```
+
+파일은 `<out>/<닉네임>/{YYYYMMDD_HHMMSS(UTC)}_{닉네임}_{맵}_{매치ID 앞 8자}.rep` 형태로 저장됩니다.
+
+```
+저장: replays\oooweiwei\20260528_202640_oooweiwei_Backrooms 1.1_44DC52CE.rep
+완료: 다운로드 1건, 중복 건너뜀 2건, 실패 0건
+```
+
+다운로드가 하나라도 실패하면 나머지는 계속 시도한 뒤 종료 코드 1로 끝납니다 (실패한 매치는 DB에 기록되지 않아 다음 실행에서 재시도).
+`replays/`와 `data/`는 `.gitignore`에 포함되어 있습니다.
+
 ## 테스트
 
 StarCraft.exe 없이 실행됩니다 (subprocess/urllib 모킹).
