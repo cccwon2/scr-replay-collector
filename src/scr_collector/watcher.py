@@ -86,11 +86,11 @@ def collect_for_target(
         if storage.has_match(key):
             result.duplicates += 1
             continue
-        if not url:
+        if not url or entry["create_time"] is None:
             try:
                 client.fill_missing_replay_url(port, entry, timeout)
             except client.ScrClientError as exc:
-                print(f"경고: 매치 {key}의 리플레이 URL 조회 실패: {exc}", file=sys.stderr)
+                print(f"경고: 매치 {key}의 리플레이 정보 조회 실패: {exc}", file=sys.stderr)
             url = entry["url"]
         if not url:
             result.no_url += 1

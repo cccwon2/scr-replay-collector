@@ -64,10 +64,15 @@ python -m scr_collector download --toon <닉네임>
 python -m scr_collector download --toon <닉네임> --gateway 30 --limit 10 --out ./replays --db ./data/state.db --port 50123 --timeout 30
 ```
 
-파일은 `<out>/<닉네임>/{YYYYMMDD_HHMMSS(UTC)}_{닉네임}_{맵}_{매치ID 앞 8자}.rep` 형태로 저장됩니다.
+파일은 `<out>/<닉네임>/{YYYYMMDD_HHMMSS(UTC)}_{매치업}_{결과}_{맵}_{매치ID 앞 8자}.rep` 형태로 저장됩니다.
+
+- `매치업`: 1대1이고 추적 대상이 `players`에 있으면 `추적대상(P)_vs_상대(T)` (종족을 모르면 `(P)` 생략). 그 외에는 `닉네임`만 사용합니다.
+- `결과`: 승리 `W`, 패배 `L`. 알 수 없거나 무승부면 생략합니다. `맵`이 비어 있으면 역시 생략합니다.
+- 시간 정보가 없거나 API의 미설정 값(`0xFFFFFFFF` = `4294967295`)이면 `unknown`으로 표시하며, 새 매치는 playerinfo에서 시간을 보충합니다.
+- Windows 금지 문자는 `_`로 바뀌고, 전체 파일명은 180자 이하입니다 (`.rep`와 매치ID 접미사는 유지).
 
 ```
-저장: replays\oooweiwei\20260528_202640_oooweiwei_Backrooms 1.1_44DC52CE.rep
+저장: replays\oooweiwei\20260528_202640_oooweiwei(Z)_vs_PlutoV2.0(Z)_W_Backrooms 1.1_44DC52CE.rep
 완료: 다운로드 1건, 중복 건너뜀 2건, 실패 0건
 ```
 

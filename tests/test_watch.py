@@ -478,5 +478,96 @@ class MissingUrlFallbackTests(WatchTestBase):
         self.assertEqual(self.info_calls, [])
 
 
+class SentinelCreateTimeTests(WatchTestBase):
+    """`create_time = 0xFFFFFFFF` is backfilled from playerinfo for new matches only."""
+
+    TOONS = ("alpha",)
+    SENTINEL = 4294967295
+
+    def setUp(self):
+        super().setUp()
+        original = self.api.fetch_aurora_profile
+        self.info_time = 1780000000
+        self.info_calls = []
+
+        def profile_with_sentinel(port, toon, gateway=30, request_flags="scr_profile", timeout=0):
+            profile = original(port, toon, gateway, request_flags, timeout)
+            for r in profile["replays"]:
+                r["create_time"] = self.SENTINEL
+            return profile
+
+        def fake_match_info(port, match_id, timeout=0):
+            self.info_calls.append(match_id)
+            replay = {"url": url_for("alpha", 1), "create_time": self.info_time}
+            return {"replays": [replay]}
+
+        for p in (
+            mock.patch("scr_collector.client.fetch_aurora_profile", profile_with_sentinel),
+            mock.patch("scr_collector.client.fetch_match_info", fake_match_info),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def collect(self, storage):
+        return watcher.collect_for_target(50123, storage, "alpha", 30, 10, self.tmp / "out", 5.0)
+
+    def names(self):
+        return sorted(p.name for p in (self.tmp / "out" / "alpha").glob("*.rep"))
+
+    def test_create_time_backfilled_from_playerinfo(self):
+        with Storage(self.tmp / "s.db") as storage:
+            result = self.collect(storage)
+            row = storage._conn.execute(
+                "SELECT create_time FROM replays WHERE match_id = ?", (guid_for("alpha", 1),)
+            ).fetchone()
+        self.assertEqual((result.downloaded, result.failed), (2, 0))
+        self.assertEqual(len(self.info_calls), 2)
+        self.assertEqual(row, (1780000000,))
+        self.assertEqual(len(self.names()), 2)
+        for name in self.names():
+            self.assertTrue(name.startswith("20260528_202640_alpha_"), name)
+            self.assertNotIn("21060207", name)
+
+    def test_unknown_when_playerinfo_has_no_valid_time(self):
+        self.info_time = self.SENTINEL
+        with Storage(self.tmp / "s.db") as storage:
+            result = self.collect(storage)
+            row = storage._conn.execute(
+                "SELECT create_time FROM replays WHERE match_id = ?", (guid_for("alpha", 1),)
+            ).fetchone()
+        self.assertEqual((result.downloaded, result.failed), (2, 0))
+        self.assertEqual(row, (None,))
+        for name in self.names():
+            self.assertTrue(name.startswith("unknown_alpha_"), name)
+            self.assertNotIn("21060207", name)
+
+    def test_unknown_when_playerinfo_lookup_fails_but_download_continues(self):
+        err = io.StringIO()
+        with Storage(self.tmp / "s.db") as storage, mock.patch(
+            "scr_collector.client.fetch_match_info",
+            side_effect=client.ApiRequestError("HTTP 500", status=500),
+        ), contextlib.redirect_stderr(err):
+            result = self.collect(storage)
+        self.assertEqual((result.downloaded, result.failed), (2, 0))
+        self.assertIn("경고", err.getvalue())
+        self.assertTrue(all(n.startswith("unknown_alpha_") for n in self.names()))
+
+    def test_already_downloaded_matches_trigger_no_lookup(self):
+        with Storage(self.tmp / "s.db") as storage:
+            storage.record_download(guid_for("alpha", 1))
+            storage.record_download(guid_for("alpha", 2))
+            result = self.collect(storage)
+        self.assertEqual((result.downloaded, result.duplicates), (0, 2))
+        self.assertEqual(self.info_calls, [])
+
+    def test_valid_create_time_triggers_no_lookup(self):
+        with mock.patch(
+            "scr_collector.client.fetch_aurora_profile", self.api.fetch_aurora_profile
+        ), Storage(self.tmp / "s.db") as storage:
+            result = self.collect(storage)
+        self.assertEqual(result.downloaded, 2)
+        self.assertEqual(self.info_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
